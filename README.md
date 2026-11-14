@@ -15,6 +15,8 @@ WorkBuddy 国内版、国际版和华为云 CodeArts 的统一 API 网关，内�
 
 ## 快速开始
 
+从 [Releases](https://github.com/1731373663/unigw2api/releases) 下载 Windows 或 Linux amd64 发布包。
+
 使用发布包中的程序，或按下文从源码构建：
 
 ```bash
