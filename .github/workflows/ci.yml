@@ -78,6 +78,7 @@ jobs:
       - run: docker compose --project-name unigw2api-ci build
       - name: Verify Compose deployment and persistent mounts
         run: |
+          set -eux
           jq '.api_key = "integration-key" | .ui.password = "integration-password"' config.example.json > config.json
           mkdir -p auths data
           sudo chown -R 10001:10001 auths data
@@ -95,16 +96,19 @@ jobs:
           wait_for_gateway
           test "$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:7863/v1/models)" = 401
           test "$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:7863/healthz)" = 503
-          docker compose --project-name unigw2api-ci exec -T unigw sh -ec '
+          docker compose --project-name unigw2api-ci exec -T unigw sh -exc '
             test "$(id -u)" = 10001
             test -r /app/config.json
-            test ! -w /app/config.json
+            if (exec 3>>/app/config.json) 2>/dev/null; then
+              echo "Expected config.json to be mounted read-only" >&2
+              exit 1
+            fi
             printf "%s\n" persistent-data > /app/data/ci-persistence
             printf "%s\n" persistent-auths > /app/auths/.ci-persistence
           '
           docker compose --project-name unigw2api-ci up --detach --no-build --force-recreate
           wait_for_gateway
-          docker compose --project-name unigw2api-ci exec -T unigw sh -ec '
+          docker compose --project-name unigw2api-ci exec -T unigw sh -exc '
             test "$(cat /app/data/ci-persistence)" = persistent-data
             test "$(cat /app/auths/.ci-persistence)" = persistent-auths
           '
