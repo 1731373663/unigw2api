@@ -1,0 +1,94 @@
+{
+  "listen": ":7863",
+  "api_key": "",
+  "auth_dir": "./auths",
+  "state_file": "./data/state.json",
+  "gui_enabled": true,
+  "codearts_enabled": true,
+  "codearts_max_concurrent": 1,
+  "codearts": {
+    "watch_enabled": true,
+    "credits_auto_claim": false,
+    "benefit_auto_claim": false,
+    "oauth_callback_host": ""
+  },
+  "ui": {
+    "username": "admin",
+    "password": "change-this-password",
+    "session_ttl": "12h"
+  },
+  "read_only": false,
+  "dangerous_ops": false,
+  "credentials_file": "./data/credentials.json",
+  "pricing_file": "./data/pricing.json",
+  "server": {
+    "max_body_mb": 8,
+    "metrics_enabled": true,
+    "metrics_file": "./data/metrics.json"
+  },
+  "cooldown": {
+    "soft_rate": "600s",
+    "soft_rate_max": "2h"
+  },
+  "schedule": {
+    "checkin_hours": [9, 21],
+    "travel_hours": [9, 21],
+    "activity_hours": [10],
+    "keepalive_hours": [22],
+    "school_hours": [12],
+    "cat_hours": [1],
+    "checkin_enabled": true,
+    "travel_enabled": true,
+    "activity_enabled": true,
+    "keepalive_enabled": true,
+    "school_enabled": true,
+    "cat_enabled": true
+  },
+  "global": {
+    "enabled": true,
+    "chat_base": "",
+    "billing_base": ""
+  },
+  "providers": [],
+  "upstream": {
+    "timeout_seconds": 120,
+    "header_timeout_seconds": 60,
+    "idle_timeout_seconds": 300,
+    "user_agent": "",
+    "client_version": "",
+    "cli_version": "",
+    "device_token": "",
+    "device_token_file": "",
+    "client_name": "WorkBuddy",
+    "passthrough_ip": false
+  },
+  "features": {
+    "sanitize_blacklist_fingerprints": true
+  },
+  "prompt": {
+    "mode": "passthrough",
+    "file": ""
+  },
+  "upstash": {
+    "url": "",
+    "token": ""
+  },
+  "pool": {
+    "max_in_flight": 3,
+    "max_in_flight_global": 2,
+    "breaker_threshold": 3,
+    "breaker_cooldown": "30m",
+    "breaker_cooldown_max": "6h",
+    "degrade_threshold": 5,
+    "degrade_cooldown": "10m",
+    "degrade_cooldown_max": "2h",
+    "idle_weight_per_hour": 0.5,
+    "idle_weight_max": 5.0,
+    "expiring_soon": "168h"
+  },
+  "session_sticky": {
+    "enabled": true,
+    "ttl": "30m",
+    "gc_interval": "5m"
+  }
+}

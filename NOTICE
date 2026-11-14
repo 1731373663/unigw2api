@@ -1,0 +1,34 @@
+UniGW2API integration notice
+===========================
+
+An independent integration of the following MIT-licensed projects.
+Not affiliated with Tencent, Huawei, or the upstream maintainers.
+
+1. https://github.com/HITZY2002/codearts2api
+   ee754d8849bd71e02b8255d1621f5801c52e66e4
+   Copyright (c) 2026 HITZY2002
+   Imported into codearts/.
+   License: licenses/codearts2api-MIT.txt
+
+2. https://github.com/1731373663/workbuddy2api-global-fix
+   3f8661601520a2d46fc786f2e8cb57b07c8ea3ed
+   Based on https://github.com/Sliverkiss/workbuddy2api
+   Copyright (c) 2026 Sliverkiss
+   Also credits https://github.com/287775856/workbuddy2api.
+   License: LICENSE and licenses/workbuddy2api-global-fix-MIT.txt
+
+3. https://github.com/1731373663/workbuddy2api-gui-enhanced
+   Branch: codex/ios27-full-redesign
+   8ab7c12c191c5aad02505cfeaa709b3c21904abc
+   Copyright (c) 2026 Sliverkiss
+   Imported into gui/ and web/.
+   License: licenses/workbuddy2api-gui-enhanced-MIT.txt
+
+Modifications: single-process startup; separate CodeArts pool and namespace;
+Chat, Responses and Anthropic compatibility; integrated console account and
+OAuth operations; live credential reload; statistics and model-name handling;
+startup, path portability and concurrency fixes; dependency updates; tests,
+build configuration, deployment documentation and source attribution.
+
+The original MIT license texts are retained in licenses/.
+New integration code is also distributed under the MIT license.

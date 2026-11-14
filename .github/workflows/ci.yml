@@ -1,0 +1,72 @@
+name: Verify
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+        working-directory: web
+      - run: npm run build
+        working-directory: web
+      - run: npm audit --audit-level=high
+        working-directory: web
+      - run: go test ./...
+      - run: go vet ./...
+      - run: go build -trimpath -o build/ ./cmd/unigw
+      - if: runner.os == 'Linux'
+        run: go test -race ./...
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci && npm run build
+        working-directory: web
+      - run: go build -o unigw ./cmd/unigw
+      - run: npx playwright install --with-deps chromium
+        working-directory: web
+      - name: Start isolated test gateway
+        env:
+          WB2A_API_KEY: integration-key
+          WB2A_LISTEN: 127.0.0.1:17863
+          WB2A_AUTH_DIR: ./data/e2e-auths
+          WB2A_STATE_FILE: ./data/e2e-state.json
+          WBGUI_PASSWORD: integration-password
+          WBGUI_CREDENTIALS_FILE: ./data/e2e-ui.json
+          WBGUI_DANGEROUS_OPS: 'true'
+        run: |
+          ./unigw > /tmp/unigw.log 2>&1 &
+          for i in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:17863/api/session; then exit 0; fi
+            sleep 1
+          done
+          cat /tmp/unigw.log
+          exit 1
+      - run: npm run test:e2e
+        working-directory: web
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: browser-failures
+          path: web/test-results/
