@@ -70,3 +70,29 @@ jobs:
         with:
           name: browser-failures
           path: web/test-results/
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build --tag unigw2api:ci .
+      - name: Verify container startup and authentication
+        run: |
+          docker run --detach --name unigw2api-ci \
+            -p 127.0.0.1:17863:7863 \
+            -e WB2A_API_KEY=integration-key \
+            -e WBGUI_PASSWORD=integration-password \
+            unigw2api:ci
+          for i in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:17863/api/session; then break; fi
+            sleep 1
+          done
+          curl --fail --silent http://127.0.0.1:17863/api/session
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:17863/v1/models)" = 401
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:17863/healthz)" = 503
+      - name: Show container logs
+        if: failure()
+        run: docker logs unigw2api-ci
+      - name: Remove test container
+        if: always()
+        run: docker rm --force unigw2api-ci || true
