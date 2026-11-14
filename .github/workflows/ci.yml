@@ -75,24 +75,42 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - run: docker build --tag unigw2api:ci .
-      - name: Verify container startup and authentication
+      - run: docker compose --project-name unigw2api-ci build
+      - name: Verify Compose deployment and persistent mounts
         run: |
-          docker run --detach --name unigw2api-ci \
-            -p 127.0.0.1:17863:7863 \
-            -e WB2A_API_KEY=integration-key \
-            -e WBGUI_PASSWORD=integration-password \
-            unigw2api:ci
-          for i in $(seq 1 30); do
-            if curl --fail --silent http://127.0.0.1:17863/api/session; then break; fi
-            sleep 1
-          done
-          curl --fail --silent http://127.0.0.1:17863/api/session
-          test "$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:17863/v1/models)" = 401
-          test "$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:17863/healthz)" = 503
+          jq '.api_key = "integration-key" | .ui.password = "integration-password"' config.example.json > config.json
+          mkdir -p auths data
+          sudo chown -R 10001:10001 auths data
+          sudo chown 10001:10001 config.json
+          sudo chmod 700 auths data
+          sudo chmod 600 config.json
+          docker compose --project-name unigw2api-ci up --detach --no-build
+          wait_for_gateway() {
+            for i in $(seq 1 30); do
+              if curl --fail --silent http://127.0.0.1:7863/api/session; then return 0; fi
+              sleep 1
+            done
+            return 1
+          }
+          wait_for_gateway
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:7863/v1/models)" = 401
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:7863/healthz)" = 503
+          docker compose --project-name unigw2api-ci exec -T unigw sh -ec '
+            test "$(id -u)" = 10001
+            test -r /app/config.json
+            test ! -w /app/config.json
+            printf "%s\n" persistent-data > /app/data/ci-persistence
+            printf "%s\n" persistent-auths > /app/auths/.ci-persistence
+          '
+          docker compose --project-name unigw2api-ci up --detach --no-build --force-recreate
+          wait_for_gateway
+          docker compose --project-name unigw2api-ci exec -T unigw sh -ec '
+            test "$(cat /app/data/ci-persistence)" = persistent-data
+            test "$(cat /app/auths/.ci-persistence)" = persistent-auths
+          '
       - name: Show container logs
         if: failure()
-        run: docker logs unigw2api-ci
-      - name: Remove test container
+        run: docker compose --project-name unigw2api-ci logs --no-color
+      - name: Remove test containers
         if: always()
-        run: docker rm --force unigw2api-ci || true
+        run: docker compose --project-name unigw2api-ci down

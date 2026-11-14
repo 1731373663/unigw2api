@@ -13,33 +13,48 @@ WorkBuddy 国内版、国际版和华为云 CodeArts 的统一 API 网关，内�
 - 账号新增、刷新和删除后同步运行中的账号池；配置与第三方供应商修改后需重启进程。
 - 保留指定 GUI 提交的视觉设计，补充 CodeArts 页面，并更新有已知漏洞的前端依赖。
 
-## 快速开始
+## 服务器部署（Docker Compose）
 
-从 [Releases](https://github.com/1731373663/unigw2api/releases) 下载 Windows 或 Linux amd64 发布包。
-
-使用发布包中的程序，或按下文从源码构建：
+在已安装 Git、Docker Engine 和 Compose 插件的 Linux 服务器上执行。镜像构建包含前端和 Go 网关，服务器无需另装 Node.js 或 Go。
 
 ```bash
+git clone https://github.com/1731373663/unigw2api.git
+cd unigw2api
 cp config.example.json config.json
-# 编辑 config.json，设置 api_key 和 ui.password
-./unigw -config config.json
+# 用编辑器修改 config.json，设置自己的 api_key 和 ui.password
+mkdir -p auths data
+sudo chown -R 10001:10001 auths data
+sudo chown 10001:10001 config.json
+sudo chmod 700 auths data
+sudo chmod 600 config.json
+docker compose up -d --build
+docker compose ps
 ```
 
-Windows 使用 `.\unigw.exe -config config.json`。打开 <http://127.0.0.1:7863/>，使用配置中的管理账号登录。WorkBuddy 账号在“添加账号”页面添加，CodeArts 账号在“CodeArts”页面添加。
-
-也可直接通过环境变量启动：
+默认只绑定服务器的 `127.0.0.1:7863`，不会直接开放公网端口。通过同机 Nginx 的 HTTPS 站点反向代理后访问域名；也可先在自己电脑建立 SSH 隧道，再打开 <http://127.0.0.1:7863/>：
 
 ```bash
-WB2A_API_KEY='your-api-key' WBGUI_PASSWORD='your-console-password' ./unigw
+ssh -N -L 7863:127.0.0.1:7863 user@your-server
 ```
 
-未指定配置时，控制台用户名为 `admin`。应设置自己的口令。网页改密码后的凭据存入 `data/credentials.json`，重启后优先于配置与环境变量。
+将 `user@your-server` 替换为服务器的 SSH 用户和地址。控制台与 API 在同一服务中运行；WorkBuddy 账号在“添加账号”页面添加，CodeArts 账号在“CodeArts”页面添加。尚无可服务账号时 `/healthz` 返回 503，控制台仍可使用。
+
+更新前备份 `config.json`、`auths/` 和 `data/`，然后执行：
+
+```bash
+git pull --ff-only
+docker compose up -d --build --force-recreate
+```
+
+Nginx 配置、持久化、日志及配置修改方式见 [服务器部署文档](DEPLOYMENT.md)。Compose 默认只读挂载 `config.json`，请在服务器上编辑配置并重建容器，面板在线配置保存不可用。
+
+默认控制台用户名为 `admin`。网页改密码后的凭据存入 `data/credentials.json`，重启后优先于配置与环境变量。
 
 两类账号共用 `auths/` 目录，凭证分别为 `workbuddy-*.json` 和 `codearts-*.json`。CodeArts 授权默认回调到浏览器所在机器的 `127.0.0.1:7863/oauth/callback`；网关在远端时，可在控制台提交完整回调地址，继续打开返回的授权链接，再提交最终回调。会话在内存中保存 15 分钟，重启后需重新授权。
 
 ## API
 
-Base URL：`http://127.0.0.1:7863/v1`，鉴权：`Authorization: Bearer <api_key>`。面板 Cookie 用于 `/api/*`，与 API Key 分开。
+Base URL：服务器本机或 SSH 隧道使用 `http://127.0.0.1:7863/v1`；配置 HTTPS 反向代理后使用 `https://你的域名/v1`。鉴权：`Authorization: Bearer <api_key>`。面板 Cookie 用于 `/api/*`，与 API Key 分开。
 
 | 路径 | 用途 |
 | --- | --- |
@@ -87,7 +102,7 @@ CodeArts 在上游未返回 usage 时沿用原项目的估算逻辑，不能据�
 
 只读与高危开关是面板权限。API Key 仍可调用原始网关管理接口，应视为管理凭据。`auths/`、`data/` 和本地配置不进入版本库。数据目录含令牌、DPoP 私钥、管理口令与请求统计。CodeArts 状态保存在 `data/state.json.codearts.json`。
 
-## 构建
+## 开发构建
 
 需要 Go 1.23+、Node.js 22.12+：
 
@@ -101,7 +116,7 @@ go vet ./...
 go build -trimpath -o unigw ./cmd/unigw
 ```
 
-源码包含已构建的前端资源，纯 Go 构建可直接使用。修改 React 后需重新构建前端。Docker 与浏览器测试见 [DEPLOYMENT.md](DEPLOYMENT.md)，验证范围见 [VALIDATION.md](VALIDATION.md)。
+源码包含已构建的前端资源，纯 Go 构建可直接使用。修改 React 后需重新构建前端。服务器部署使用上面的 Compose 流程即可。浏览器测试见 [DEPLOYMENT.md](DEPLOYMENT.md)，验证范围见 [VALIDATION.md](VALIDATION.md)。
 
 ## 原项目与许可证
 
