@@ -143,6 +143,9 @@ func main() {
 	// 聊天 SSE 流中空闲上限（S3 空闲监控读取）。
 	up.IdleTimeout = time.Duration(cfg.Upstream.IdleTimeoutSeconds) * time.Second
 	up.SanitizeFingerprints = cfg.Features.SanitizeBlacklistFingerprints
+	// 出站产品名归一的目标名（空 = 内置默认）：请求体里自称的客户端产品名整词
+	// 替换为该值，打断上游按连续文本片段做的渠道指纹匹配（见 upstream/brand.go）。
+	upstream.SetBrandAlias(cfg.Upstream.BrandAlias)
 	// 出站 UA（A 段）：非空才做显式覆盖，空 = 默认 WorkBuddy 三段式
 	// `WorkBuddy/<client_version> WorkBuddy/<client_version> CLI/<cli_version>`。
 	up.UserAgent = cfg.Upstream.UserAgent

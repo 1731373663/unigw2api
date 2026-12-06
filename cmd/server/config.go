@@ -100,6 +100,11 @@ type Config struct {
 		// PassthroughIP 是否透传客户端 IP（X-Forwarded-For/X-Real-IP 首段）给上游。
 		// 缺省 false（反代安全边界：不把内网/代理 IP 暴露给上游）；true 才透传。
 		PassthroughIP bool `json:"passthrough_ip"`
+		// BrandAlias 出站产品名归一的目标名（见 internal/upstream/brand.go）。
+		// 空 = 内置默认（upstream.DefaultBrandAlias）：请求体里自称的客户端产品名
+		// （含大小写变体、含 Codex/CC 等 CLI 名）整词替换为该值，打断上游按连续
+		// 文本片段做的渠道指纹匹配。替换只发生在出站方向，客户端看到的响应不变。
+		BrandAlias string `json:"brand_alias"`
 	} `json:"upstream"`
 
 	Features struct {
@@ -297,6 +302,9 @@ func applyEnv(c *Config) {
 		if b, err := strconv.ParseBool(v); err == nil {
 			c.Features.SanitizeBlacklistFingerprints = b
 		}
+	}
+	if v := os.Getenv("WB2A_BRAND_ALIAS"); v != "" {
+		c.Upstream.BrandAlias = v
 	}
 	if v := os.Getenv("WB2A_PROMPT_MODE"); v != "" {
 		c.Prompt.Mode = v

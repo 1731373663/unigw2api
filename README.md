@@ -99,8 +99,23 @@ CodeArts 在上游未返回 usage 时沿用原项目的估算逻辑，不能据�
 | `ui` | 管理账号及会话有效期 |
 | `read_only` | `false`，关闭面板写操作 |
 | `dangerous_ops` | `false`，解锁删除、启用和清冷却 |
+| `upstream.brand_alias` | `DeepSeekbuudy`；出站产品名归一的目标名，也可用 `WB2A_BRAND_ALIAS` |
+| `features.sanitize_blacklist_fingerprints` | `true`；出站请求体指纹脱敏，`false` 完全还原 |
 
 只读与高危开关是面板权限。API Key 仍可调用原始网关管理接口，应视为管理凭据。`auths/`、`data/` 和本地配置不进入版本库。数据目录含令牌、DPoP 私钥、管理口令与请求统计。CodeArts 状态保存在 `data/state.json.codearts.json`。
+
+## 出站改写层
+
+上游的内容/渠道校验按**连续的文本片段**做指纹匹配：请求体里只要有一段连续字符与官方客户端原文重合，整单被拒（`400`，`code=11128`，`Illegal API invocation from an unapproved channel`）。它不只认产品名，所以换掉一个词、插零宽空格、转大写都无效——实测只有改掉字母本身才通过。
+
+网关在出站方向做两层改写，两层叠加、互不替代，实现见 `internal/upstream/brand.go` 与 `internal/upstream/sanitize.go`：
+
+1. **产品名归一**：请求体里自称的客户端产品名整词替换为 `upstream.brand_alias`（默认 `DeepSeekbuudy`）。匹配要求两侧都是词边界，且右侧排除 `-` `.` `/` `:` `@`，因此 `authorized`、`amplifier`、`codebuddy.cn`、`WorkBuddy/5.5.4` 这类标识符不会被切坏——被改坏的畸形英文本身就是更强的"非官方客户端"特征。`claude` / `cursor` / `copilot` / `gemini` 等与普通英文词同形的名字，只在同段出现归属语（`official` / `you are` / `assistant` / `CLI` / `made by` …）时才替换。
+2. **触发句整句同义改写**：身份句、分支句、Codex instructions 首句、反馈句（含仓库链接）整句重写成中性表述，语义保留、字面量与官方不同。逐词替换会留下其余片段继续连续命中，因此不采用。
+
+另外沿用既有的剥离层：计费归属头键值整段删除、裸键名缩写、`cc_*` 尾随键值清理，以及裸错误码 `11128` 的连字符打断。改写只作用于出站请求体的 `content` / `reasoning_content` / `tool_calls[].function.arguments`，不动多模态的 image part、工具名与调用编号等结构性字段；客户端收到的响应不受影响。
+
+关闭方式：`features.sanitize_blacklist_fingerprints=false`（或 `WB2A_SANITIZE_FINGERPRINTS=false`）完全还原原始请求体。
 
 ## 开发构建
 

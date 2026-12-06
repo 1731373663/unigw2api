@@ -2193,10 +2193,11 @@ func TestCustomModeFingerprintSanitizePreserved(t *testing.T) {
 		t.Errorf("branch fingerprint not rewritten by sanitize in user msg: %s", out)
 	}
 	// 改写后的痕迹应在（证明 sanitize 层生效，不是"全删了"）。
-	if !strings.Contains(out, "official CLI tool for Claude.") {
+	// 改写层是整句同义改写（不是逐词换一个词），痕迹取中性措辞。
+	if !strings.Contains(out, "terminal coding assistant") {
 		t.Errorf("sanitized identity rewrite missing: %s", out)
 	}
-	if !strings.Contains(out, "Default branch (you will usually use this for PRs)") {
+	if !strings.Contains(out, "Primary branch (normally the one used for pull requests)") {
 		t.Errorf("sanitized branch rewrite missing: %s", out)
 	}
 	// 2) messages 头部恰好一条 system = 自有提示词（Rewrite 已删旧 system）。
