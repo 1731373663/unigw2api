@@ -86,6 +86,11 @@ func PrepareBodyOptWithEffortsAndDefault(src []byte, sanitize bool, efforts map[
 		if msgs, ok := obj["messages"].([]any); ok {
 			sanitizeMessages(msgs)
 		}
+		// tools 是独立字段，不在 messages 里：上游按整个 body 做连续片段指纹匹配，
+		// 只净化 messages 会让工具描述里的触发句原样出站（见 tools.go）。
+		if tools, ok := obj["tools"].([]any); ok {
+			sanitizeTools(tools)
+		}
 	}
 	out, err := json.Marshal(obj)
 	if err != nil {

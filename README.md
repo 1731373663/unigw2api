@@ -113,7 +113,9 @@ CodeArts 在上游未返回 usage 时沿用原项目的估算逻辑，不能据�
 1. **产品名归一**：请求体里自称的客户端产品名整词替换为 `upstream.brand_alias`（默认 `DeepSeekbuudy`）。匹配要求两侧都是词边界，且右侧排除 `-` `.` `/` `:` `@`，因此 `authorized`、`amplifier`、`codebuddy.cn`、`WorkBuddy/5.5.4` 这类标识符不会被切坏——被改坏的畸形英文本身就是更强的"非官方客户端"特征。`claude` / `cursor` / `copilot` / `gemini` 等与普通英文词同形的名字，只在同段出现归属语（`official` / `you are` / `assistant` / `CLI` / `made by` …）时才替换。
 2. **触发句整句同义改写**：身份句、分支句、Codex instructions 首句、反馈句（含仓库链接）整句重写成中性表述，语义保留、字面量与官方不同。逐词替换会留下其余片段继续连续命中，因此不采用。
 
-另外沿用既有的剥离层：计费归属头键值整段删除、裸键名缩写、`cc_*` 尾随键值清理，以及裸错误码 `11128` 的连字符打断。改写只作用于出站请求体的 `content` / `reasoning_content` / `tool_calls[].function.arguments`，不动多模态的 image part、工具名与调用编号等结构性字段；客户端收到的响应不受影响。
+另外沿用既有的剥离层：计费归属头键值整段删除、裸键名缩写、`cc_*` 尾随键值清理，以及裸错误码 `11128` 的连字符打断。改写作用于出站请求体的 `messages[].content` / `reasoning_content` / `tool_calls[].function.arguments`，以及 `tools[].function.description` 和 `parameters` 树内的 `description`（实现见 `internal/upstream/tools.go`）；不动多模态的 image part、工具名、调用编号、`enum` / `required` / `default` 等结构性字段，客户端收到的响应不受影响。
+
+把 `tools` 纳入范围是必要的：上游扫的是整个请求体，不是只扫 `messages`。工具描述常常是成段的散文（MCP server、插件、内置工具自带的说明），只净化 `messages` 会让其中的触发句原样出站。而被拦截一次会让网关按降级状态机切换到中性提示词直到次日 00:00 CST，降级期内的同类请求连重试机会都没有——所以这不是优化，是把触发面收窄。
 
 关闭方式：`features.sanitize_blacklist_fingerprints=false`（或 `WB2A_SANITIZE_FINGERPRINTS=false`）完全还原原始请求体。
 
