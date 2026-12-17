@@ -18,7 +18,7 @@ RUN set -eu; for tool in login credit signin trial activity; do \
     done
 
 FROM alpine:3.23
-RUN apk add --no-cache ca-certificates tzdata python3 bash \
+RUN apk add --no-cache ca-certificates tzdata python3 bash docker-cli \
     && adduser -D -u 10001 app \
     && mkdir -p /app/auths /app/data \
     && chown -R app:app /app

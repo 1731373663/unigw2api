@@ -8,6 +8,7 @@ package ops
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -85,6 +86,16 @@ func (s *Service) RestartContainer(ctx context.Context) (string, error) {
 	if _, err := exec.LookPath("docker"); err != nil {
 		return "", fmt.Errorf("环境中找不到 docker 命令，无法重启")
 	}
+	if s.isSelfContainer() {
+		// 面板与网关同处一个容器时，docker restart 会终止本进程；
+		// 同步等待会让浏览器收到空响应、误以为重启失败。先返回再异步重启。
+		name := s.cfg.DockerContainer
+		go func() {
+			time.Sleep(800 * time.Millisecond)
+			_ = exec.Command("docker", "restart", name).Run()
+		}()
+		return fmt.Sprintf("容器 %s 正在重启", name), nil
+	}
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "docker", "restart", s.cfg.DockerContainer).CombinedOutput()
@@ -107,4 +118,18 @@ func firstLine(s string) string {
 		return s[:300]
 	}
 	return s
+}
+
+// isSelfContainer 报告配置的容器是否就是当前进程所在的容器。
+// Docker 默认以容器短 ID 作为主机名，与 docker inspect 的完整 ID 前缀比对即可。
+func (s *Service) isSelfContainer() bool {
+	host, err := os.Hostname()
+	if err != nil || host == "" {
+		return false
+	}
+	out, err := exec.Command("docker", "inspect", "--format", "{{.Id}}", s.cfg.DockerContainer).Output()
+	if err != nil {
+		return false
+	}
+	return strings.HasPrefix(strings.TrimSpace(string(out)), host)
 }

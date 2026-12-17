@@ -348,6 +348,14 @@ func chatToResponses(body []byte, model string) ([]byte, error) {
 		return nil, fmt.Errorf("parse chat request: %w", err)
 	}
 	out := map[string]any{"model": model}
+	// 推理档位：Chat 的 reasoning_effort → Responses 的 reasoning.effort。
+	if v, ok := in["reasoning_effort"].(string); ok && strings.TrimSpace(v) != "" {
+		out["reasoning"] = map[string]any{"effort": v}
+	} else if v, ok := in["reasoningEffort"].(string); ok && strings.TrimSpace(v) != "" {
+		out["reasoning"] = map[string]any{"effort": v}
+	} else if v, ok := in["reasoning"].(map[string]any); ok {
+		out["reasoning"] = v
+	}
 	if v, ok := in["stream"]; ok {
 		out["stream"] = v
 	}
@@ -522,6 +530,8 @@ func (r *responsesToChatReader) Read(p []byte) (int, error) {
 				switch ev.Type {
 				case "response.output_text.delta":
 					r.writeDelta(ev.Delta, nil)
+				case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+					r.writeReasoningDelta(ev.Delta)
 				case "response.function_call_arguments.delta":
 					r.writeToolDelta(ev.ItemID, ev.Name, ev.CallID, ev.Args)
 				case "response.output_text.done":
@@ -552,6 +562,14 @@ func (r *responsesToChatReader) Read(p []byte) (int, error) {
 }
 
 func (r *responsesToChatReader) Close() error { return r.src.Close() }
+
+func (r *responsesToChatReader) writeReasoningDelta(text string) {
+	chunk := map[string]any{"id": r.id, "object": "chat.completion.chunk", "created": r.created, "model": r.model, "choices": []any{map[string]any{"index": 0, "delta": map[string]any{"reasoning_content": text}, "finish_reason": nil}}}
+	raw, _ := json.Marshal(chunk)
+	r.buf.WriteString("data: ")
+	r.buf.Write(raw)
+	r.buf.WriteString("\n\n")
+}
 
 func (r *responsesToChatReader) writeDelta(text string, usage map[string]any) {
 	chunk := map[string]any{"id": r.id, "object": "chat.completion.chunk", "created": r.created, "model": r.model, "choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": text}, "finish_reason": nil}}}
@@ -596,6 +614,9 @@ func responsesToChat(raw []byte, model string) ([]byte, error) {
 				Type string `json:"type"`
 				Text string `json:"text"`
 			} `json:"content"`
+			Summary []struct {
+				Text string `json:"text"`
+			} `json:"summary"`
 		} `json:"output"`
 		Usage map[string]any `json:"usage"`
 	}
@@ -604,9 +625,14 @@ func responsesToChat(raw []byte, model string) ([]byte, error) {
 		return nil, fmt.Errorf("parse responses response: %w", err)
 	}
 	var text strings.Builder
+	var reasoning strings.Builder
 	var calls []any
 	for _, item := range env.Output {
 		switch item.Type {
+		case "reasoning":
+			for _, part := range item.Summary {
+				reasoning.WriteString(part.Text)
+			}
 		case "message":
 			for _, part := range item.Content {
 				if part.Type == "output_text" || part.Text != "" {
@@ -618,6 +644,9 @@ func responsesToChat(raw []byte, model string) ([]byte, error) {
 		}
 	}
 	message := map[string]any{"role": "assistant", "content": text.String()}
+	if reasoning.Len() > 0 {
+		message["reasoning_content"] = reasoning.String()
+	}
 	if len(calls) > 0 {
 		message["tool_calls"] = calls
 	}
@@ -694,8 +723,10 @@ func rewriteModelWithEfforts(body []byte, model string, efforts []string) ([]byt
 		return nil, fmt.Errorf("parse request body: %w", err)
 	}
 	obj["model"] = model
-	delete(obj, "reasoning_effort")
-	delete(obj, "reasoningEffort")
+	if len(efforts) == 0 {
+		delete(obj, "reasoning_effort")
+		delete(obj, "reasoningEffort")
+	}
 	out, err := json.Marshal(obj)
 	if err != nil {
 		return nil, err

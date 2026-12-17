@@ -38,7 +38,7 @@ export default function Providers({ session }: { session: SessionInfo }) {
   const renameModel = (index: number, id: string, name: string) =>
     setModels(index, modelsOf(index).map((m) => m.id === id ? { ...m, name } : m))
   const setModelEfforts = (index: number, id: string, raw: string) => {
-    const efforts = raw.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
+    const efforts = raw.split(/[,，]/).map((s) => s.trim().toLowerCase()).filter(Boolean)
     setModels(index, modelsOf(index).map((m) => m.id === id ? { ...m, efforts, default_effort: efforts.includes(m.default_effort ?? '') ? m.default_effort : (efforts[0] ?? '') } : m))
   }
   const addModel = (index: number) => {
