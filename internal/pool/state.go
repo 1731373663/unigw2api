@@ -211,6 +211,10 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 			Samples:   prev.Samples + 1,
 		}
 	}
+	// 本函数改了 credits / creditsExpiring（持久化字段）：必须置 dirty，否则
+	// 5s flusher 可能已消费掉前一次 NoteSuccess 的 dirty，本次扣减直到下次别的
+	// 变更前都不会落盘 → 重启后余额回退（丢扣费）。
+	p.dirty.Store(true)
 }
 
 // NoteSuccess 成功请求累加成功计数、刷新 lastSuccess，并清空连续失败与熔断运行态。
@@ -271,7 +275,7 @@ func (p *Pool) SetModelAllowedHook(fn func(uid, model string) bool) {
 // AvailableUIDs 返回当前 healthy 且未占满在途名额的账号 UID 列表（按 UID 排序，稳定输出）。
 // 供会话粘性路由（internal/session）做快路径命中校验 + 双段分配；无可用返回空切片。
 func (p *Pool) AvailableUIDs() []string {
-	return p.availableUIDsLocked("", func(e *entry, now time.Time) bool { return e.healthy(now) })
+	return p.availableUIDsLocked("", "", func(e *entry, now time.Time) bool { return e.healthy(now) })
 }
 
 // AvailableUIDsForModel 同 AvailableUIDs，但把健康口径换成 healthyForModel：
@@ -282,14 +286,16 @@ func (p *Pool) AvailableUIDs() []string {
 // realm=="" 退化语义锚点测试。
 // 供会话粘性按模型分配与命中校验；model 为空时等价于 AvailableUIDs。
 func (p *Pool) AvailableUIDsForModel(model string) []string {
-	return p.availableUIDsLocked("",
+	return p.availableUIDsLocked("", model,
 		func(e *entry, now time.Time) bool { return e.healthyForModel(now, model) })
 }
 
 // availableUIDsLocked 是 AvailableUIDs 四变体（AvailableUIDs/ForModel/ForRealm/
 // ForModelRealm）共用的遍历实现：realm 过滤（""=全池）+ 可替换健康口径（healthy /
 // healthyForModel）+ 在途占满过滤，输出按 UID 排序（稳定）。调用方必须不持锁。
-func (p *Pool) availableUIDsLocked(realm string, health func(e *entry, now time.Time) bool) []string {
+// model 非空时叠加 per-account 模型策略（modelAllowed）过滤——与 pick（pick.go:59）
+// 同口径：被 enabled_models 禁掉该模型的账号也不应进入可用的粘性候选集。
+func (p *Pool) availableUIDsLocked(realm, model string, health func(e *entry, now time.Time) bool) []string {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	now := time.Now()
@@ -299,6 +305,9 @@ func (p *Pool) availableUIDsLocked(realm string, health func(e *entry, now time.
 			continue
 		}
 		if !health(e, now) {
+			continue
+		}
+		if model != "" && p.modelAllowed != nil && !p.modelAllowed(uid, model) {
 			continue
 		}
 		if p.inFlightFull(e) {
@@ -325,6 +334,9 @@ func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
 	now := time.Now()
 	if !e.healthyForModel(now, model) {
 		return nil
+	}
+	if model != "" && p.modelAllowed != nil && !p.modelAllowed(uid, model) {
+		return nil // 该账号对该模型被 enabled_models 禁掉：与 pick 同口径，不能走粘性命中
 	}
 	if p.inFlightFull(e) {
 		return nil
@@ -401,7 +413,8 @@ func (p *Pool) countsDetailedForRealm(realm string) (total, healthy, cooling, di
 //   - true ：账号只是被并发占满，短暂等待名额释放即可继续，不该直接失败。
 //
 // 并发突发的 Codex 多请求场景下，后者占绝大多数，直接 503 会表现为“中途断线”。
-// realm 非空时只统计该域；model 非空时按模型级冷却豁免口径判定。
+// realm 非空时只统计该域；model 非空时按 healthyForModel 的严格模型口径判定
+// （该模型上被 6004 限流的号不算「健康但占满」）。
 func (p *Pool) HealthyButFull(model, realm string) bool {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -416,11 +429,17 @@ func (p *Pool) HealthyButFull(model, realm string) bool {
 		if !p.inFlightFull(e) {
 			continue // 未占满的账号 Pick 本身就能选到，不属于本情形
 		}
-		healthy := e.healthy(now)
+		// model 非空时必须用 healthyForModel 的严格口径：6004 模型级冷却的号对请求
+		// 模型不可用，不是「健康但占满」。若仍叠加 modelExempt() 兜底，会把
+		// 「仅该模型被 6004 限流 + 在途满」的号误报为健康可等 → handler 的
+		// fullWaitBudget（600×150ms≈90s）空等而非立即 503。
 		if model != "" {
-			healthy = e.healthyForModel(now, model)
+			if e.healthyForModel(now, model) {
+				return true
+			}
+			continue
 		}
-		if healthy || e.modelExempt() {
+		if e.healthy(now) || e.modelExempt() {
 			return true
 		}
 	}
@@ -526,7 +545,23 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		if st.CoolRemaining < 0 {
 			st.CoolRemaining = 0
 		}
-		st.CoolKind = e.coolKind.String()
+		// CoolKind 按“当前生效的截止”分派：账号级 until 生效时用 e.coolKind；
+		// 仅熔断（breakerUntil）生效时 e.coolKind 是零值（=CoolHard 的 "hard_credit"），
+		// 直接 String() 会误报「余额不足」→ 显式报 "breaker"（并给 reason 文案）。
+		untilActive := !e.until.IsZero() && now.Before(e.until)
+		breakerActive := !e.breakerUntil.IsZero() && now.Before(e.breakerUntil)
+		switch {
+		case untilActive:
+			st.CoolKind = e.coolKind.String()
+		case breakerActive:
+			st.CoolKind = "breaker"
+			if st.Reason == "" {
+				st.Reason = breakerReason
+			}
+		default:
+			// 纯降权形态（无生效的 until/熔断）走下面 degrade 分支。
+			st.CoolKind = ""
+		}
 		// 纯降权形态（无生效的 until/熔断）时 reason 取连败文案：降权由 NoteFailures
 		// 触发，不写 until/reason（coolKind 也不是它写的），运维在 /status 需要看到
 		// "为什么非健康"。有生效冷却时以冷却 reason 为准（冷却通常语义更具体）。

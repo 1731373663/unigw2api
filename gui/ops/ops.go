@@ -534,6 +534,9 @@ func (s *Service) Travel(ctx context.Context, uid string) (*OpResult, error) {
 
 // Revive asks the gateway to clear an account cooldown from the live balance.
 func (s *Service) Revive(ctx context.Context, uid string) (map[string]any, error) {
+	if err := s.ensureWritable(); err != nil {
+		return nil, err
+	}
 	res, err := s.gw.ReviveAccount(ctx, uid)
 	if err != nil {
 		return res, err
@@ -547,7 +550,7 @@ func (s *Service) CreditsFor(ctx context.Context, uid string) (*upstream.Credits
 	if err != nil {
 		return nil, err
 	}
-	if a.NeedsRefresh(10 * time.Minute) {
+	if !s.cfg.ReadOnly && a.NeedsRefresh(10*time.Minute) {
 		if err := s.refreshAccount(a); err != nil {
 			return nil, fmt.Errorf("刷新 token 失败: %w", err)
 		}
@@ -587,7 +590,8 @@ func (s *Service) Profile(ctx context.Context, uid string, silent bool) (map[str
 		out["upstream_error"] = "读取凭证失败: " + err.Error()
 		return out, nil
 	}
-	if a.NeedsRefresh(10 * time.Minute) {
+	// 只读模式下不刷新/落盘凭证；用内存中的现有 token 继续查询（过期则由上游报错）。
+	if !s.cfg.ReadOnly && a.NeedsRefresh(10*time.Minute) {
 		if err := s.refreshAccount(a); err != nil {
 			out["upstream_error"] = "刷新 token 失败: " + err.Error()
 			return out, nil

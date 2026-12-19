@@ -8,6 +8,7 @@ package ops
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"strings"
@@ -89,10 +90,15 @@ func (s *Service) RestartContainer(ctx context.Context) (string, error) {
 	if s.isSelfContainer() {
 		// 面板与网关同处一个容器时，docker restart 会终止本进程；
 		// 同步等待会让浏览器收到空响应、误以为重启失败。先返回再异步重启。
+		// 异步执行仍保留超时与错误日志：docker 不可用/容器名错误时至少留下可排查的痕迹。
 		name := s.cfg.DockerContainer
 		go func() {
 			time.Sleep(800 * time.Millisecond)
-			_ = exec.Command("docker", "restart", name).Run()
+			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+			defer cancel()
+			if out, err := exec.CommandContext(ctx, "docker", "restart", name).CombinedOutput(); err != nil {
+				log.Printf("ERR: [ops] docker restart %s failed: %v: %s", name, err, firstLine(string(out)))
+			}
 		}()
 		return fmt.Sprintf("容器 %s 正在重启", name), nil
 	}
@@ -127,7 +133,9 @@ func (s *Service) isSelfContainer() bool {
 	if err != nil || host == "" {
 		return false
 	}
-	out, err := exec.Command("docker", "inspect", "--format", "{{.Id}}", s.cfg.DockerContainer).Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "docker", "inspect", "--format", "{{.Id}}", s.cfg.DockerContainer).Output()
 	if err != nil {
 		return false
 	}

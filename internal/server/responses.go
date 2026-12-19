@@ -409,7 +409,7 @@ func trimResponsesToolHistory(items []map[string]any) []map[string]any {
 	seen := map[string]bool{}
 	for _, it := range items {
 		typ, _ := it["type"].(string)
-		if typ != "function_call" && typ != "tool_search_call" {
+		if typ != "function_call" && typ != "tool_search_call" && typ != "custom_tool_call" {
 			continue
 		}
 		id := responsesToolCallID(it)
@@ -429,8 +429,8 @@ func trimResponsesToolHistory(items []map[string]any) []map[string]any {
 	for _, it := range items {
 		typ, _ := it["type"].(string)
 		switch typ {
-		case "function_call", "tool_search_call",
-			"function_call_output", "tool_search_output":
+		case "function_call", "tool_search_call", "custom_tool_call",
+			"function_call_output", "tool_search_output", "custom_tool_call_output":
 			if drop[responsesToolCallID(it)] {
 				continue
 			}
@@ -536,6 +536,26 @@ func responsesToChatWithHistory(body []byte, prior []any) ([]byte, *responsesReq
 
 	knownCalls := map[string]bool{}
 	skippedCalls := map[string]bool{}
+	// prior（previous_response_id 回放的历史）里的 assistant 消息已带 tool_calls：
+	// 它们的 call_id 必须计入 knownCalls，否则本轮只回传 function_call_output 时
+	// 会被当成孤儿输出丢弃（上游收到不配对的工具历史 11148）。
+	for _, m := range prior {
+		msg, _ := m.(map[string]any)
+		if msg == nil {
+			continue
+		}
+		if calls, ok := msg["tool_calls"].([]any); ok {
+			for _, rawCall := range calls {
+				call, _ := rawCall.(map[string]any)
+				if call == nil {
+					continue
+				}
+				if id, _ := call["id"].(string); id != "" {
+					knownCalls[id] = true
+				}
+			}
+		}
+	}
 	appendInput := func(items []map[string]any) {
 		logResponsesInputShape(items)
 		for _, it := range items {
@@ -588,10 +608,32 @@ func responsesToChatWithHistory(body []byte, prior []any) ([]byte, *responsesReq
 					"id": callID, "type": "function",
 					"function": map[string]any{"name": "tool_search", "arguments": args},
 				})
-			case "function_call_output":
+			case "custom_tool_call":
+				// convertResponsesTool 把 custom 工具映射成单 input 参数的 function；
+				// 历史里的 custom_tool_call 要同样还原成 function_call，否则工具历史丢失。
+				callID, _ := it["call_id"].(string)
+				if callID == "" {
+					callID, _ = it["id"].(string)
+				}
+				name, _ := it["name"].(string)
+				if callID == "" || strings.TrimSpace(name) == "" {
+					log.Printf("WARN: [responses] dropping malformed custom_tool_call call_id=%q name=%q", callID, name)
+					if callID != "" {
+						skippedCalls[callID] = true
+					}
+					continue
+				}
+				input, _ := it["input"].(string)
+				argsRaw, _ := json.Marshal(map[string]any{"input": input})
+				knownCalls[callID] = true
+				pendingCalls = append(pendingCalls, map[string]any{
+					"id": callID, "type": "function",
+					"function": map[string]any{"name": encodeToolName(name), "arguments": string(argsRaw)},
+				})
+			case "custom_tool_call_output", "function_call_output":
 				callID, _ := it["call_id"].(string)
 				if callID == "" || skippedCalls[callID] || !knownCalls[callID] {
-					log.Printf("WARN: [responses] dropping orphan function_call_output call_id=%q", callID)
+					log.Printf("WARN: [responses] dropping orphan %s call_id=%q", typ, callID)
 					continue
 				}
 				flushAssistant()
@@ -785,7 +827,11 @@ func responsesToChatWithHistory(body []byte, prior []any) ([]byte, *responsesReq
 			var tc map[string]any
 			if json.Unmarshal(req.ToolChoice, &tc) == nil {
 				if name, ok := tc["name"].(string); ok && name != "" {
-					chat["tool_choice"] = map[string]any{"type": "function", "function": map[string]any{"name": name}}
+					// tools 声明已用 encodeToolName 编码，tool_choice 指向同一工具必须同样编码。
+					if ns, _ := tc["namespace"].(string); ns != "" {
+						name = ns + "." + name
+					}
+					chat["tool_choice"] = map[string]any{"type": "function", "function": map[string]any{"name": encodeToolName(name)}}
 				}
 			}
 		}
@@ -817,6 +863,18 @@ func responsesToChatWithHistory(body []byte, prior []any) ([]byte, *responsesReq
 		if json.Unmarshal(req.Text, &t) == nil && len(t.Format) > 0 {
 			chat["response_format"] = t.Format
 		}
+	}
+	if req.PromptCacheKey != "" {
+		chat["prompt_cache_key"] = req.PromptCacheKey
+	}
+	// metadata（至少 conversation_id / conversationId）原样透传：下游 session.ResolveConversationID
+	// 与上游 X-Conversation-ID / prompt_cache_key 会话段都依赖它，丢掉会让粘性会话失效。
+	if len(req.Metadata) > 0 {
+		chat["metadata"] = req.Metadata
+	} else if req.User != "" {
+		// OpenAI Responses 的顶层 user 字段：无 metadata 时映射进 metadata.user_id，
+		// 让下游粘性会话（session.ExtractKey 兜底 user_id）仍能按用户聚合。
+		chat["metadata"] = map[string]any{"user_id": req.User}
 	}
 	chat["stream"] = req.Stream
 	out, err := json.Marshal(chat)
@@ -861,7 +919,7 @@ func usageToResponses(u *UsageDetail) map[string]any {
 		"output_tokens":         u.CompletionTokens,
 		"total_tokens":          u.TotalTokens,
 		"input_tokens_details":  map[string]any{"cached_tokens": u.CacheHitTokens},
-		"output_tokens_details": map[string]any{"reasoning_tokens": 0},
+		"output_tokens_details": map[string]any{"reasoning_tokens": u.ReasoningTokens},
 	}
 }
 
@@ -1098,6 +1156,7 @@ func (h *Handler) saveResponsesEnvelope(meta *responsesRequest, env map[string]a
 // 与 reasoning 关联；这里保留 content=tool_calls 的配对语义）。两者都无 → nil。
 func assistantMessageFromOutput(output []any) map[string]any {
 	var text strings.Builder
+	var reasoning strings.Builder
 	var calls []any
 	for _, item := range output {
 		m, _ := item.(map[string]any)
@@ -1107,6 +1166,8 @@ func assistantMessageFromOutput(output []any) map[string]any {
 		switch m["type"] {
 		case "message":
 			text.WriteString(outputMessageText(m))
+		case "reasoning":
+			reasoning.WriteString(reasoningItemText(m))
 		case "function_call":
 			callID, _ := m["call_id"].(string)
 			if callID == "" {
@@ -1116,11 +1177,26 @@ func assistantMessageFromOutput(output []any) map[string]any {
 			args, _ := m["arguments"].(string)
 			calls = append(calls, map[string]any{
 				"id": callID, "type": "function",
-				"function": map[string]any{"name": name, "arguments": args},
+				// 输出给客户端时用了 decodeToolName 的原始名；持久化回放时必须重新编码，
+				// 否则下一轮 prior 回放会以未编码名出站（含 . 或 / 的名字非法）。
+				"function": map[string]any{"name": encodeToolName(name), "arguments": args},
+			})
+		case "tool_search_call":
+			callID, _ := m["call_id"].(string)
+			if callID == "" {
+				callID, _ = m["id"].(string)
+			}
+			args := "{}"
+			if raw, err := json.Marshal(m["arguments"]); err == nil && len(raw) > 0 {
+				args = string(raw)
+			}
+			calls = append(calls, map[string]any{
+				"id": callID, "type": "function",
+				"function": map[string]any{"name": "tool_search", "arguments": args},
 			})
 		}
 	}
-	if len(calls) == 0 && text.Len() == 0 {
+	if len(calls) == 0 && text.Len() == 0 && reasoning.Len() == 0 {
 		return nil
 	}
 	msg := map[string]any{"role": "assistant"}
@@ -1128,6 +1204,11 @@ func assistantMessageFromOutput(output []any) map[string]any {
 		msg["content"] = s
 	} else {
 		msg["content"] = nil
+	}
+	if r := reasoning.String(); r != "" {
+		msg["reasoning_content"] = r
+	} else if len(calls) > 0 {
+		msg["reasoning_content"] = "continued tool use"
 	}
 	if len(calls) > 0 {
 		msg["tool_calls"] = calls
@@ -1258,6 +1339,7 @@ type responsesCall struct {
 	callID string
 	name   string
 	args   strings.Builder
+	sent   int // 已作为 delta 发出的参数字节数
 	index  int
 	added  bool
 }
@@ -1332,32 +1414,78 @@ func (p *responsesStreamProxy) Flush() {
 		p.fl.Flush()
 	}
 }
+
+// streamError 实现 handler 的 streamError(error) 接口：流中途读/解析/上游错误帧
+// 时由 handler 调用，finish 据此发 response.failed 而不是谎报 response.completed。
+func (p *responsesStreamProxy) streamError(err error) {
+	if err == nil {
+		return
+	}
+	p.hadError = true
+	if p.errMsg == "" {
+		p.errMsg = err.Error()
+	}
+}
 func (p *responsesStreamProxy) allocIndex() int {
 	i := p.nextIndex
 	p.nextIndex++
 	return i
 }
 
-// drain 解析缓冲区里已完整的 SSE 帧。
+// drain 解析缓冲区里已完整的 SSE 帧（兼容 CRLF 行尾与 "data:" 后无空格）。
 func (p *responsesStreamProxy) drain() {
 	for {
 		raw := p.buf.String()
-		idx := strings.Index(raw, "\n\n")
+		idx, sepLen := nextSSEFrameSep(raw)
 		if idx < 0 {
 			return
 		}
-		frame := raw[:idx]
-		p.buf.Next(idx + 2)
-		frame = strings.TrimSpace(frame)
-		if !strings.HasPrefix(frame, "data: ") {
+		frame := strings.TrimSpace(raw[:idx])
+		p.buf.Next(idx + sepLen)
+		payload, ok := sseFrameDataPayload(frame)
+		if !ok {
 			continue
 		}
-		payload := strings.TrimPrefix(frame, "data: ")
 		if payload == "[DONE]" {
 			return
 		}
 		p.handleChunk(payload)
 	}
+}
+
+// nextSSEFrameSep 找下一个空行帧分隔符（\n\n 或 \r\n\r\n），返回位置与分隔符长度。
+func nextSSEFrameSep(raw string) (int, int) {
+	lf := strings.Index(raw, "\n\n")
+	crlf := strings.Index(raw, "\r\n\r\n")
+	switch {
+	case lf < 0 && crlf < 0:
+		return -1, 0
+	case crlf >= 0 && (lf < 0 || crlf <= lf):
+		return crlf, 4
+	default:
+		return lf, 2
+	}
+}
+
+// sseFrameDataPayload 从一帧里取出 data 负载：支持多行 data 拼接与 "data:" 后
+// 空格可选（标准 SSE 语义）。
+func sseFrameDataPayload(frame string) (string, bool) {
+	var parts []string
+	for _, line := range strings.Split(strings.ReplaceAll(frame, "\r\n", "\n"), "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		parts = append(parts, strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
+	}
+	if len(parts) == 0 {
+		return "", false
+	}
+	payload := strings.Join(parts, "\n")
+	if payload == "[DONE]" {
+		return "[DONE]", true
+	}
+	return payload, true
 }
 
 func (p *responsesStreamProxy) handleChunk(payload string) {
@@ -1511,6 +1639,9 @@ func (p *responsesStreamProxy) appendToolCalls(tcs []any) {
 			if call.callID == "" {
 				call.callID = responsesNewID("call")
 			}
+			if v, ok := fn["arguments"].(string); ok && v != "" {
+				call.args.WriteString(v)
+			}
 			if call.name != "" && !call.added {
 				call.added = true
 				call.index = p.allocIndex()
@@ -1518,12 +1649,20 @@ func (p *responsesStreamProxy) appendToolCalls(tcs []any) {
 					"output_index": call.index,
 					"item":         responsesToolCallItem(call.id, call.callID, call.name, "", "in_progress"),
 				})
-			}
-			if v, ok := fn["arguments"].(string); ok && v != "" {
-				call.args.WriteString(v)
-				if call.added && decodeToolName(call.name) != "tool_search" {
+				// name 之前到达的参数已缓存在 call.args：首次 added 时补发，不能丢首片。
+				if pending := call.args.String(); pending != "" && decodeToolName(call.name) != "tool_search" {
 					p.emit("response.function_call_arguments.delta", map[string]any{
-						"item_id": call.id, "output_index": call.index, "delta": v,
+						"item_id": call.id, "output_index": call.index, "delta": pending,
+					})
+					call.sent = len(pending)
+				}
+			} else if call.added && call.args.Len() > call.sent {
+				full := call.args.String()
+				delta := full[call.sent:]
+				call.sent = len(full)
+				if decodeToolName(call.name) != "tool_search" {
+					p.emit("response.function_call_arguments.delta", map[string]any{
+						"item_id": call.id, "output_index": call.index, "delta": delta,
 					})
 				}
 			}

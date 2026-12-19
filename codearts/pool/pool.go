@@ -533,6 +533,21 @@ func (p *Pool) ReleaseLock(name string) {
 // 高并发请求在此排队等待槽位释放，而非立即失败跳号。
 // timeout=0 时等价于非阻塞 AcquireLock。
 func (p *Pool) AcquireLockWait(name string, timeout time.Duration) bool {
+	return p.acquireLockWait(context.Background(), name, timeout)
+}
+
+// AcquireLockWaitContext 与 AcquireLockWait 相同，但等待期间响应 ctx 取消：
+// 客户端断连后立即返回 false，不再空等到 timeout（原实现只 time.Sleep 不查 ctx，
+// 断连的请求会让 goroutine 最多干等 180s）。
+func (p *Pool) AcquireLockWaitContext(ctx context.Context, name string, timeout time.Duration) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return p.acquireLockWait(ctx, name, timeout)
+}
+
+// acquireLockWait 是 AcquireLockWait/AcquireLockWaitContext 的共用实现。
+func (p *Pool) acquireLockWait(ctx context.Context, name string, timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	for {
 		p.mu.Lock()
@@ -556,8 +571,12 @@ func (p *Pool) AcquireLockWait(name string, timeout time.Duration) bool {
 		if timeout <= 0 || time.Now().After(deadline) {
 			return false
 		}
-		// 避免忙轮询：每次 100ms 重试。
-		time.Sleep(100 * time.Millisecond)
+		// 避免忙轮询：每次 100ms 重试；期间 ctx 取消立即返回。
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 }
 
@@ -662,7 +681,12 @@ func (p *Pool) RefreshToken(name string) error {
 		return fmt.Errorf("no DPoP private key available; re-login required")
 	}
 
-	resp, err := acct.Client.RefreshToken(context.Background(), p.cfg.LoginConfig, refreshToken, authz.Verifier(), upstream.DPoPPrivateJWK(dpopPrivateJWK))
+	// refresh_token 与签发它的 OAuth client_id 绑定：用默认 LoginConfig 的 client_id
+	// 去刷别人签发的 refresh_token 会被 STS 拒（invalid client id）。凭证记录了
+	// ClientID 就优先用它（ClientIDOr 未记录时回落默认）。
+	lc := p.cfg.LoginConfig
+	lc.ClientID = authz.ClientIDOr(lc.ClientID)
+	resp, err := acct.Client.RefreshToken(context.Background(), lc, refreshToken, authz.Verifier(), upstream.DPoPPrivateJWK(dpopPrivateJWK))
 	if err != nil {
 		return fmt.Errorf("refresh failed: %w", err)
 	}

@@ -138,12 +138,16 @@ func isBrandWordByte(b byte) bool {
 
 // brandBoundaryOK 判断 name 在 text[i:i+n] 处是否整词命中。
 //
-// 左侧：必须是开头或非标识符字符（挡住 authori|zed、xworkbuddy）。
+// 左侧：必须是开头或非标识符字符且不属于 brandRightStop（挡住 authori|zed、
+// xworkbuddy、x-brand、gpt-5.3-brand）。
 // 右侧：必须是结尾、非标识符字符，且不属于 brandRightStop（挡住 claude-3-5、
 // codebuddy.cn、cursor/v2）。
 func brandBoundaryOK(text string, i, n int) bool {
-	if i > 0 && isBrandWordByte(text[i-1]) {
-		return false
+	if i > 0 {
+		prev := text[i-1]
+		if isBrandWordByte(prev) || strings.ContainsRune(brandRightStop, rune(prev)) {
+			return false
+		}
 	}
 	end := i + n
 	if end >= len(text) {
@@ -156,20 +160,76 @@ func brandBoundaryOK(text string, i, n int) bool {
 	return !strings.ContainsRune(brandRightStop, rune(c))
 }
 
-// hasBrandAttribution 同段文本是否带归属语（小写比较）。
+// isAttrWordByte 归属语词边界判定用的词内字节（ASCII 字母数字下划线）。
+func isAttrWordByte(b byte) bool { return isBrandWordByte(b) }
+
+// containsMarkerBounded 判断 lower 是否包含 marker，且 marker 若是词形
+// （首/尾为词内字节）则要求两侧是词边界。避免 "ide" 命中 inside/video。
+func containsMarkerBounded(lower, marker string) bool {
+	if marker == "" {
+		return false
+	}
+	first := marker[0]
+	last := marker[len(marker)-1]
+	needLeft := isAttrWordByte(first)
+	needRight := isAttrWordByte(last)
+	for from := 0; from < len(lower); {
+		i := strings.Index(lower[from:], marker)
+		if i < 0 {
+			return false
+		}
+		i += from
+		end := i + len(marker)
+		okLeft := !needLeft || i == 0 || !isAttrWordByte(lower[i-1])
+		okRight := !needRight || end >= len(lower) || !isAttrWordByte(lower[end])
+		if okLeft && okRight {
+			return true
+		}
+		from = i + 1
+	}
+	return false
+}
+
+// hasBrandAttribution 同段文本是否带归属语（小写比较，按词边界命中）。
 func hasBrandAttribution(lower string) bool {
 	for _, m := range brandAttributionMarkers {
-		if strings.Contains(lower, m) {
+		if containsMarkerBounded(lower, m) {
 			return true
 		}
 	}
 	return false
 }
 
+// asciiLower 仅折叠 ASCII 大写字母（'A'-'Z'），逐字节同长度：
+// 与 strings.ToLower 不同，不会改变任何非 ASCII 字符的字节长度，因此返回串与
+// 原串下标一一对应，可用于安全切片。品牌名全部是 ASCII 小写，ASCII 折叠足够。
+func asciiLower(text string) string {
+	// 多数文本没有大写字母：探测一次，无大写直接返回原串（零分配）。
+	hasUpper := false
+	for i := 0; i < len(text); i++ {
+		if text[i] >= 'A' && text[i] <= 'Z' {
+			hasUpper = true
+			break
+		}
+	}
+	if !hasUpper {
+		return text
+	}
+	b := []byte(text)
+	for i := 0; i < len(b); i++ {
+		if b[i] >= 'A' && b[i] <= 'Z' {
+			b[i] += 'a' - 'A'
+		}
+	}
+	return string(b)
+}
+
 // replaceBrandName 把 text 里整词命中的 name（大小写不敏感）替换为 alias。
 // 逐字节扫描而非正则：一次遍历、零正则编译开销，且边界判定可读。
+// 小写化只用同长度 ASCII 折叠：strings.ToLower 会把 İ/Ⱥ 等 Unicode 字符改成
+// 不同字节长度的序列，导致 lower 的下标切原 text 时错位甚至 panic。
 func replaceBrandName(text, name, alias string) string {
-	lower := strings.ToLower(text)
+	lower := asciiLower(text)
 	n := len(name)
 	if n == 0 || len(lower) < n {
 		return text
@@ -206,11 +266,11 @@ func rewriteBrandNames(text string) string {
 		return text
 	}
 	alias := BrandAlias()
-	lower := strings.ToLower(text)
+	lower := asciiLower(text)
 	for _, name := range brandNamesUnconditional {
 		if strings.Contains(lower, name) {
 			text = replaceBrandName(text, name, alias)
-			lower = strings.ToLower(text)
+			lower = asciiLower(text)
 		}
 	}
 	if !hasBrandAttribution(lower) {
@@ -219,7 +279,7 @@ func rewriteBrandNames(text string) string {
 	for _, name := range brandNamesContextual {
 		if strings.Contains(lower, name) {
 			text = replaceBrandName(text, name, alias)
-			lower = strings.ToLower(text)
+			lower = asciiLower(text)
 		}
 	}
 	return text
@@ -231,7 +291,7 @@ func containsBrandName(text string) bool {
 	if text == "" {
 		return false
 	}
-	lower := strings.ToLower(text)
+	lower := asciiLower(text)
 	for _, name := range brandNamesUnconditional {
 		if strings.Contains(lower, name) {
 			return true

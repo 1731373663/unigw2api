@@ -731,8 +731,10 @@ func TestStreamMidStreamErrorFramePassthrough(t *testing.T) {
 		"data: [DONE]\n\n"
 
 	rec := httptest.NewRecorder()
-	if err := Stream(rec, strings.NewReader(raw)); err != nil {
-		t.Fatal(err)
+	// 流内 error 帧：已原样透传给客户端，同时 Stream 返回错误通知调用方
+	// （handler 据此不把这单记为成功、不喂 NoteSuccess/粘性绑定）。
+	if err := Stream(rec, strings.NewReader(raw)); err == nil {
+		t.Fatal("mid-stream error frame must surface as a non-nil error")
 	}
 	body := rec.Body.String()
 	// 错误帧原文存续：message/code/requestId 都在。

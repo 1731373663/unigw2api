@@ -220,6 +220,14 @@ func sanitizeMessages(messages []any) bool {
 				changed = true
 			}
 		}
+		// 旧 reasoning 字段（backfillReasoningContent 会把它复制到 reasoning_content，
+		// 但原字段仍会随消息出站）：不净化等于留了一条指纹泄漏通道。
+		if r, ok := m["reasoning"].(string); ok {
+			if s := sanitizeText(r); s != r {
+				m["reasoning"] = s
+				changed = true
+			}
+		}
 		if tc, ok := m["tool_calls"]; ok {
 			if sanitizeToolCalls(tc) {
 				changed = true

@@ -302,6 +302,11 @@ func cooledReasonLocked(e *entry, now time.Time) (coolKind CoolKind, reason stri
 	if e.disabled || (!e.until.IsZero() && now.Before(e.until)) {
 		return e.coolKind, e.reason
 	}
+	// 仅熔断生效（until 零值/已过期、breakerUntil 未来）：e.coolKind 零值 = CoolHard，
+	// 直接透出会误报 "hard_credit" 且 reason 空。与 statusOf 同口径报 breaker。
+	if !e.breakerUntil.IsZero() && now.Before(e.breakerUntil) {
+		return CoolBreaker, breakerReason
+	}
 	return 0, ""
 }
 

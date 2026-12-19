@@ -11,8 +11,9 @@ import (
 type CoolKind int
 
 const (
-	CoolHard CoolKind = iota // 余额不足 → 冷却到次日 04:00（等签到恢复）
-	CoolSoft                 // 429 → 短冷却
+	CoolHard    CoolKind = iota // 余额不足 → 冷却到次日 04:00（等签到恢复）
+	CoolSoft                    // 429 → 短冷却
+	CoolBreaker                 // 仅熔断期（breakerUntil 生效、无账号级 until）
 )
 
 func (k CoolKind) String() string {
@@ -21,6 +22,8 @@ func (k CoolKind) String() string {
 		return "hard_credit"
 	case CoolSoft:
 		return "soft_rate"
+	case CoolBreaker:
+		return "breaker"
 	}
 	return "unknown"
 }
@@ -29,6 +32,10 @@ func (k CoolKind) String() string {
 // reason（"429 rate limit" / "waf 403 block" / "余额不足"）共用一个字段，
 // 运维在 /status 一处即可看到「为什么被降权/冷却」，不新增台账字段。
 const degradeReason = "consecutive failures"
+
+// breakerReason 仅熔断（breakerUntil 生效、无账号级 until）时 /status 的 reason 文案：
+// 该形态下 e.coolKind 是零值（CoolHard），直接 String() 会误报 "hard_credit"。
+const breakerReason = "circuit breaker"
 
 // Status 单个账号对外暴露的状态（脱敏）。
 type Status struct {
@@ -133,6 +140,12 @@ type entry struct {
 	// 条目。PR #96 把 6004 改成精确对齐上游重置墙钟后，单模型冷却可长达数小时，
 	// 跨重启是常态；不持久化会导致 healthyForModel 重启失忆、重新踩 6004 雷区。
 	modelCooldowns map[string]modelCooldown
+	// modelBlockHits 11102 负缓存的累计命中次数（model → hits），独立于 modelCooldowns
+	// 存放：pruneExpiredModelCooldowns 到期会 delete 整个 modelCooldown 条目，若把 Hits
+	// 存在条目里，过期后重学恒为 1 → 指数退避（6h→12h→24h）永不升级。此表不随 prune
+	// 删除，只有该模型真实成功（BlockModelClear/NoteModelSuccess）或冷却域清零
+	// （clearCoolingLocked）才清。运行态不持久化（同 modelCost 口径）。
+	modelBlockHits map[string]int
 	// sessionDeadFails 连续 12153（ErrSessionDead）计数。12153 在真实环境会被临时性触发
 	// （网络抖动/上游闪断/refresh 竞态），一次失败就永久禁用太粗暴——连续达到阈值才判死。
 	// 持久化（stateAccount.SessionDeadFails）：上游持续 session dead 时重启归零会导致

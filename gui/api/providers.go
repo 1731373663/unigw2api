@@ -48,10 +48,10 @@ func normalizeProviders(raw any) []providerConfig {
 			continue
 		}
 		p := providerConfig{
-			Name:      strings.TrimSpace(fmt.Sprint(m["name"])),
-			BaseURL:   strings.TrimRight(strings.TrimSpace(fmt.Sprint(m["base_url"])), "/"),
-			APIKey:    strings.TrimSpace(fmt.Sprint(m["api_key"])),
-			Protocol:  normalizeProviderProtocol(fmt.Sprint(m["protocol"])),
+			Name:      providerString(m["name"]),
+			BaseURL:   strings.TrimRight(providerString(m["base_url"]), "/"),
+			APIKey:    providerString(m["api_key"]),
+			Protocol:  normalizeProviderProtocol(providerString(m["protocol"])),
 			Models:    normalizeProviderModels(m["models"]),
 			ModelsSet: m["models_set"] == true || m["models"] != nil,
 		}
@@ -150,6 +150,9 @@ func (s *Server) handleProvidersPut(w http.ResponseWriter, r *http.Request) {
 		}
 		p.BaseURL = strings.TrimRight(strings.TrimSpace(p.BaseURL), "/")
 		p.APIKey = strings.TrimSpace(p.APIKey)
+		if p.APIKey == "<nil>" {
+			p.APIKey = ""
+		}
 		p.Protocol = normalizeProviderProtocol(p.Protocol)
 		if p.Name == "" || p.BaseURL == "" {
 			continue
@@ -161,8 +164,8 @@ func (s *Server) handleProvidersPut(w http.ResponseWriter, r *http.Request) {
 		// The Gemini Code Assist provider has no user-supplied base URL; it talks
 		// to Google fixed Cloud Code endpoint, so a placeholder is accepted.
 		if normalizeProviderProtocol(p.Protocol) != "gemini_code_assist" {
-			if _, err := url.ParseRequestURI(p.BaseURL); err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Base URL 非法: " + p.BaseURL})
+			if err := validateProviderBaseURL(p.BaseURL); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 				return
 			}
 		}
@@ -207,6 +210,10 @@ func (s *Server) handleProvidersPut(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleProviderTest(w http.ResponseWriter, r *http.Request) {
+	if err := s.svc.EnsureWritable(); err != nil {
+		writeError(w, err)
+		return
+	}
 	var req struct {
 		providerConfig
 		TestModel string `json:"test_model"`
@@ -232,6 +239,9 @@ func (s *Server) handleProviderTest(w http.ResponseWriter, r *http.Request) {
 }
 
 func testProviderModel(ctx context.Context, p providerConfig, model string) error {
+	if err := validateProviderBaseURL(p.BaseURL); err != nil {
+		return err
+	}
 	proto := normalizeProviderProtocol(p.Protocol)
 	endpoint := strings.TrimRight(p.BaseURL, "/") + "/chat/completions"
 	payload := map[string]any{"model": model, "messages": []any{map[string]any{"role": "user", "content": "ping"}}, "stream": false}
@@ -261,6 +271,10 @@ func testProviderModel(ctx context.Context, p providerConfig, model string) erro
 	return nil
 }
 func (s *Server) handleProviderModels(w http.ResponseWriter, r *http.Request) {
+	if err := s.svc.EnsureWritable(); err != nil {
+		writeError(w, err)
+		return
+	}
 	var req providerConfig
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "参数格式错误: " + err.Error()})
@@ -274,9 +288,30 @@ func (s *Server) handleProviderModels(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"models": models, "count": len(models)})
 }
 
+// validateProviderBaseURL 校验供应商 Base URL：仅允许 http/https，拒绝带用户信息的地址。
+func validateProviderBaseURL(raw string) error {
+	u, err := url.ParseRequestURI(strings.TrimSpace(raw))
+	if err != nil {
+		return fmt.Errorf("Base URL 非法: %s", raw)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("Base URL 仅支持 http/https: %s", raw)
+	}
+	if u.User != nil {
+		return fmt.Errorf("Base URL 不能包含用户名或密码")
+	}
+	if strings.TrimSpace(u.Host) == "" {
+		return fmt.Errorf("Base URL 缺少主机名: %s", raw)
+	}
+	return nil
+}
+
 func fetchProviderModels(ctx context.Context, p providerConfig) ([]providerModel, error) {
 	if strings.TrimSpace(p.BaseURL) == "" {
 		return nil, fmt.Errorf("Base URL 不能为空")
+	}
+	if err := validateProviderBaseURL(p.BaseURL); err != nil {
+		return nil, err
 	}
 	endpoint := strings.TrimRight(p.BaseURL, "/") + "/models"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)

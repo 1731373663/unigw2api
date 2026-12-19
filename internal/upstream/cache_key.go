@@ -10,10 +10,14 @@
 package upstream
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"strings"
+	"sync/atomic"
+	"time"
 )
 
 // InjectPromptCacheKey 在已改写的出站 body 上注入 prompt_cache_key 字段。
@@ -63,8 +67,9 @@ func InjectPromptCacheKey(body []byte, uid, conversationID string) []byte {
 // buildCacheKey 生成 `wb2a-<uid8>-<convHex>` 格式的稳定 cache key。
 //
 // uid8 提供账号隔离段；convHex = sha256(uid + conversationID)[:16] 的 hex 提供会话段
-// （同账号同会话稳定、不同会话不同）。会话源为空时 convHex 仍由 uid 单独哈希，
-// 保证跨账号绝不碰撞但同一空会话不复用（空会话 = 新会话语义）。
+// （同账号同会话稳定、不同会话不同）。会话源为空时（空会话 = 新会话语义，不同请求
+// 之间不应复用前缀缓存）用进程内随机盐代替 conversation 参与哈希：同账号所有空会话
+// 不再共享同一个固定 key，同时 uid 仍是隔离因子、跨账号绝不碰撞。
 func buildCacheKey(uid, conversation string) string {
 	uid8 := uid
 	if len(uid8) > 8 {
@@ -73,9 +78,29 @@ func buildCacheKey(uid, conversation string) string {
 	if uid8 == "" {
 		uid8 = "-"
 	}
-	sum := sha256.Sum256([]byte(uid + "|" + conversation))
+	source := conversation
+	if source == "" {
+		source = emptyConversationSaltNow()
+	}
+	sum := sha256.Sum256([]byte(uid + "|" + source))
 	convHex := hex.EncodeToString(sum[:16])
 	return "wb2a-" + uid8 + "-" + convHex
+}
+
+// emptyConversationSalt 进程级随机盐（每次启动随机）。每次调用再混入计数器，
+// 使无会话请求各自得到不同 cache key。
+var emptyConversationSalt = func() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("t%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b)
+}
+
+var emptyConversationSeq atomic.Uint64
+
+func emptyConversationSaltNow() string {
+	return fmt.Sprintf("%s-%d", emptyConversationSalt(), emptyConversationSeq.Add(1))
 }
 
 // strField 从 map 取 string 字段，非 string 或空串返回 ""。

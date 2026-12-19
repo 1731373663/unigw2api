@@ -311,14 +311,22 @@ func ExtractKey(body []byte) string {
 		if v := strOrEmpty(meta["conversationId"]); v != "" {
 			return v
 		}
-		if v := strOrEmpty(meta["user_id"]); v != "" {
-			return v
-		}
 	}
 	if v := strOrEmpty(obj["conversation_id"]); v != "" {
 		return v
 	}
-	return strOrEmpty(obj["conversationId"])
+	if v := strOrEmpty(obj["conversationId"]); v != "" {
+		return v
+	}
+	// metadata.user_id 只是最后兜底（注释 289-298 的声明顺序）：必须在所有
+	// conversation_id/camelCase 判断之后——否则 body 同时带 metadata.user_id 与
+	// 顶层 conversation_id 时返回 user_id，同用户所有会话共用一个 sticky key。
+	if meta, ok := obj["metadata"].(map[string]any); ok {
+		if v := strOrEmpty(meta["user_id"]); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // strOrEmpty 把 JSON 字符串字段安全转 string（非字符串类型返回空）。

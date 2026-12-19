@@ -273,20 +273,34 @@ func (h *Handler) oauthCallback(w http.ResponseWriter, r *http.Request) {
 	log.Printf("oauth callback hit: has_code=%t has_secret=%t has_redirect=%t", code != "", secret != "", redirect != "")
 	// portal 第一次回调：带 secret + redirect，要求 307 跳转（登录页链路的一部分）。
 	if secret != "" && redirect != "" {
+		// 未鉴权的 /oauth/callback 不能拿任意 redirect 直接 307（开放重定向），
+		// 也不能只凭一个已知 ticket_id 就改写 pending login 的 secret。
+		// 校验：https + host 等于 LoginConfig.PortalHost 的 host + ticket_id 属于
+		// 当前活跃的登录会话（与 adminOAuthImportCallback 的 portal 校验同口径）。
+		u, uerr := url.Parse(redirect)
+		portal, perr := url.Parse(h.cfg.LoginConfig.PortalHost)
+		valid := uerr == nil && u != nil && u.Scheme == "https" && u.User == nil &&
+			perr == nil && portal != nil && portal.Host != "" && strings.EqualFold(u.Host, portal.Host)
+		var tid string
+		if valid {
+			tid = u.Query().Get("ticket_id")
+			valid = tid != "" && h.oauth.getByTicket(tid) != nil
+		}
+		if !valid {
+			log.Printf("oauth callback: rejected non-portal redirect")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte("<h3>登录回调参数不合法</h3>"))
+			return
+		}
 		// 用 redirect 里的 ticket_id 定位 pending login，并把华为云下发的 secret 换进去
 		// （ticket 轮询必须用 portal 的 secret，而不是本地生成的）。
-		if u, err := url.Parse(redirect); err == nil {
-			tid := u.Query().Get("ticket_id")
-			if tid != "" {
-				h.oauth.enableTicketFallbackByTicket(tid, secret)
-				h.loginMu.Lock()
-				if p, ok := h.logins[tid]; ok {
-					p.Secret = secret
-					log.Printf("oauth callback: updated secret for ticket=%s", shortID(tid))
-				}
-				h.loginMu.Unlock()
-			}
+		h.oauth.enableTicketFallbackByTicket(tid, secret)
+		h.loginMu.Lock()
+		if p, ok := h.logins[tid]; ok {
+			p.Secret = secret
+			log.Printf("oauth callback: updated secret for ticket=%s", shortID(tid))
 		}
+		h.loginMu.Unlock()
 		http.Redirect(w, r, redirect, http.StatusTemporaryRedirect)
 		return
 	}
@@ -384,6 +398,12 @@ func (h *Handler) saveLoginResult(tok *upstream.TokenResponse, codeVerifier stri
 				a.DomainID = domain
 			}
 		}
+	}
+	// 身份查询与 refresh_token 兜底都失败时 UserID 可能仍为空 → auth.FileName()
+	// 退化成 codearts-unknown.json 并以空名入池（且该文件名可被后续登录覆盖）。
+	// 空/非法 uid 直接报错：不落盘、不入池。
+	if a.UserID == "" || !safeAccountID.MatchString(a.UserID) {
+		return fmt.Errorf("login identity unavailable: empty or invalid user_id %q", a.UserID)
 	}
 	if err := auth.SaveNew(h.cfg.AuthDir, a); err != nil {
 		return err
@@ -803,19 +823,31 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 		// 阻塞等待并发槽位（上游单账号并发会话释放慢，串行最稳）。
 		// 超时 180s 排队（5 个请求 × ~30s 上限），避免高并发立即失败跳号。
-		if !h.cfg.Pool.AcquireLockWait(acct.Name, 180*time.Second) {
+		// 用 Context 版本：客户端断连立即返回，不再空等满 180s。
+		if !h.cfg.Pool.AcquireLockWaitContext(r.Context(), acct.Name, 180*time.Second) {
 			log.Printf("account %s concurrent limit reached after wait, trying next", acct.Name)
 			continue
+		}
+		// lockHeld 记录「当前是否真的持有该账号的并发槽位」：确保任何退出路径
+		// 只 ReleaseLock 一次。原实现在队列限流重试里先 ReleaseLock，若
+		// AcquireLockWait 失败后 break 落到 serr != nil 分支会再 ReleaseLock →
+		// 二次释放把同账号其他在途请求的 activeConcurrent 也扣掉，突破 maxConcurrent。
+		lockHeld := true
+		releaseLock := func() {
+			if lockHeld {
+				h.cfg.Pool.ReleaseLock(acct.Name)
+				lockHeld = false
+			}
 		}
 
 		ok, verr := h.cfg.Pool.Validate(acct)
 		if verr == nil && !ok {
-			h.cfg.Pool.ReleaseLock(acct.Name)
+			releaseLock()
 			lastErr = errors.New("token invalid")
 			continue
 		}
 		if verr != nil {
-			h.cfg.Pool.ReleaseLock(acct.Name)
+			releaseLock()
 			lastErr = verr
 			continue
 		}
@@ -877,18 +909,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			if errors.As(serr, &ae) && isQueueLimitError(ae) {
 				log.Printf("upstream queue limit retry=%d/%d account=%s, waiting %s", retry+1, h.cfg.QueueMaxAttempts, acct.Name, h.cfg.QueueRetryDelay)
-				// 释放锁让其他请求有机会，等待后重新获取
-				h.cfg.Pool.ReleaseLock(acct.Name)
+				// 释放锁让其他请求有机会，等待后重新获取（用 releaseLock 记录持有状态：
+				// 之后若重新获取失败 break，serr != nil 分支不得再 ReleaseLock 一次）。
+				releaseLock()
 				select {
 				case <-time.After(h.cfg.QueueRetryDelay):
 				case <-r.Context().Done():
 					writeOpenAIError(w, http.StatusServiceUnavailable, "client_cancelled", "client disconnected")
 					return
 				}
-				if !h.cfg.Pool.AcquireLockWait(acct.Name, 30*time.Second) {
+				if !h.cfg.Pool.AcquireLockWaitContext(r.Context(), acct.Name, 30*time.Second) {
 					lastErr = errors.New("concurrent limit: could not reacquire lock after wait")
 					break
 				}
+				lockHeld = true
 				continue
 			}
 			break // 非并发错误，跳出重试
@@ -904,7 +938,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if modelDenied {
 				markUnusable(acct.UID, model, modelAccessDeniedReason)
 			}
-			h.cfg.Pool.ReleaseLock(acct.Name) // 释放槽位再换号
+			releaseLock() // 释放槽位再换号（若重试期间已释放则不再重复减）
 			if isParamInvalidError(serr) {
 				// Client request-param problem: rotating accounts yields the same 400,
 				// and cooling accounts takes down the whole pool for minutes.
@@ -967,12 +1001,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				markUsable(acct.UID, model)
 				h.cfg.Pool.NoteSuccess(acct.Name)
 			}
-			h.cfg.Pool.ReleaseLock(acct.Name) // 释放锁
+			releaseLock() // 释放锁
 			return
 		}
 
 		markUsable(acct.UID, model)
-		h.cfg.Pool.ReleaseLock(acct.Name) // 释放锁
+		releaseLock() // 释放锁
 
 		content, finish := comp.Content, comp.Finish
 		calls := fromUpstreamToolCalls(comp.ToolCalls)

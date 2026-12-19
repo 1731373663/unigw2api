@@ -305,7 +305,7 @@ func (h *Handler) adminOAuthPoll(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if err := h.saveLoginResult(tok, sess.Verifier); err != nil {
+	if err := h.saveLoginResult(tok, sess.Verifier, sess.DPoPPrivateKey); err != nil {
 		h.oauth.finish(req.SessionID, err.Error())
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "status": "error", "message": err.Error()})
 		return

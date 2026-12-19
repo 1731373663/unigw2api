@@ -84,16 +84,22 @@ func (s *Server) handleGeminiExchange(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// 保留名称会在下次启动时触发 config.normalize 的 fatal 校验，必须在写配置前拒绝。
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		name = "gemini"
+	}
+	switch strings.ToLower(name) {
+	case "cn", "global", "codearts":
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "供应商名称为保留路由: " + name})
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	refresh, email, err := geminiExchange(ctx, code)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 		return
-	}
-	name := strings.TrimSpace(req.Name)
-	if name == "" {
-		name = "gemini"
 	}
 	doc, _, err := s.svc.ReadUpstreamConfig()
 	if err != nil {

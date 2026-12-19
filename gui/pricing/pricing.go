@@ -149,7 +149,13 @@ func (t *Table) Save() error {
 	// 用独立的序列化结构而不是拷贝 Table 本体 —— Table 内嵌 sync.RWMutex，
 	// 按值拷贝会把锁一起复制（go vet 会报 "copies lock value"），
 	// 且复制出的锁与本体无关，是典型的误用。
-	doc := diskFormat{Models: t.Models, Source: t.Source, UpdatedAt: t.UpdatedAt}
+	// map 必须在持锁期间浅拷贝：只取引用再解锁后序列化会与并发 Set/Delete
+	// 构成 map 读写竞争（fatal concurrent map read and map write）。
+	models := make(map[string]ModelPrice, len(t.Models))
+	for k, v := range t.Models {
+		models[k] = v
+	}
+	doc := diskFormat{Models: models, Source: t.Source, UpdatedAt: t.UpdatedAt}
 	t.mu.RUnlock()
 
 	raw, err := json.MarshalIndent(doc, "", "  ")

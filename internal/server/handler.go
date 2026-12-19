@@ -918,6 +918,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 				continue
 			}
+			// 刷新成功即证明 session 未死：清连续 12153 计数（与 scheduler 刷新成功同口径）。
+			h.cfg.Pool.ClearSessionDead(acct.UID)
 			acct.BackfillRealm() // 老 auth 空 realm → 落盘前补标识（幂等：已有不动）
 			if err := acct.SaveAtomic(); err != nil {
 				// 刷新成功但落盘失败：下次启动会用旧 token，必须暴露
@@ -992,6 +994,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				delete(tried, acct.UID) // 单账号池也能拿到重试机会（降级重试占一次名额）
 				releaseHeld()
 				log.Printf("WARN: [server] content-blocked (likely fingerprint false positive) -> degraded prompt retry")
+				// 降级重试是请求级重试，不是账号轮换：不消耗 MaxRotate 轮次。
+				i--
 				continue
 			}
 			if kind == upstream.ErrContentBlocked {
@@ -1027,6 +1031,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 						delete(tried, acct.UID)
 						releaseHeld()
 						log.Printf("WARN: [server] prompt-too-long: trimmed oldest history and retrying (%d/%d)", promptTrimRetries, promptTrimMaxRetries)
+						// prompt-trim 重试同样不消耗账号轮换预算（MaxRotate=1 时也能真正重试）。
+						i--
 						continue
 					}
 				}
@@ -1056,29 +1062,47 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			continue
 		}
-		h.cfg.Pool.NoteSuccess(acct.UID)
-		// 同模型成功清命：清除 modelCooldowns[model]（覆盖 11102 与 6004），并在
-		// 该模型经真实请求成功后撤销旧路径产生的账号级软限流显示；硬冷却/熔断不动。
-		h.cfg.Pool.NoteModelSuccess(acct.UID, bareModel)
-		h.cfg.Pool.ClearSameModelSoftRate(acct.UID)
-		// 粘性跟随最终成功号：本轮成功的账号成为该会话的粘性绑定（覆盖旧绑定）。
-		// 若 sticky 号失败、轮换到别的号成功，这里把会话重绑到新号，多轮对话下一跳不再随机抽。
-		if sessKey != "" && h.cfg.Session != nil {
-			h.cfg.Session.Bind(sessKey, acct.UID)
-		}
 		if peek.Stream {
 			// 流式：透传结束后立即关闭上游 body，避免 defer 在轮转场景下堆积 fd。
+			// 成功记账/粘性绑定必须在流真正成功结束后再做：流内 error 帧（6004 限流/
+			// 审核拦截等）时 upstream.Stream 会返回 *StreamError，此时不能把该号记为
+			// 成功、也不能把会话粘到坏号上。
 			st.status = http.StatusOK
 			stats := newChatStatsReaderSince(rc, st.start)
-			if err := upstream.Stream(w, stats); err != nil {
+			streamErr := upstream.Stream(w, stats)
+			if streamErr != nil {
 				if sink, ok := w.(interface{ streamError(error) }); ok {
-					sink.streamError(err)
+					sink.streamError(streamErr)
 				}
 			}
 			st.ttfb = stats.TTFB()
 			st.toks, _ = stats.Tokens()
 			st.usage = stats.Usage()
 			st.detail.FinishReason = stats.FinishReason()
+			rc.Close()
+			if streamErr != nil {
+				// 流内错误帧：按帧内容分类并施加账号策略（流已开始，无法再改 HTTP 状态码）。
+				var se *upstream.StreamError
+				if errors.As(streamErr, &se) {
+					kind := upstream.Classify(http.StatusBadRequest, se.Frame)
+					if upstream.IsModelRateLimit(se.Frame) {
+						kind = upstream.ErrSoftRate
+					}
+					h.applyErrorPolicy(acct.UID, kind, se.Frame, bareModel, &upstream.Error{Kind: kind, Status: http.StatusOK, Msg: se.Frame})
+				}
+				fail(acct.UID)
+				return
+			}
+			h.cfg.Pool.NoteSuccess(acct.UID)
+			// 同模型成功清命：清除 modelCooldowns[model]（覆盖 11102 与 6004），并在
+			// 该模型经真实请求成功后撤销旧路径产生的账号级软限流显示；硬冷却/熔断不动。
+			h.cfg.Pool.NoteModelSuccess(acct.UID, bareModel)
+			h.cfg.Pool.ClearSameModelSoftRate(acct.UID)
+			// 粘性跟随最终成功号：本轮成功的账号成为该会话的粘性绑定（覆盖旧绑定）。
+			// 若 sticky 号失败、轮换到别的号成功，这里把会话重绑到新号，多轮对话下一跳不再随机抽。
+			if sessKey != "" && h.cfg.Session != nil {
+				h.cfg.Session.Bind(sessKey, acct.UID)
+			}
 			// 成本账本：末帧 usage 带 credit 与 token 总数时记录实测单价，
 			// 供下次选号把免费/便宜的号排在前面。
 			if credit, ok := stats.Credit(); ok {
@@ -1088,16 +1112,40 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 不算合法成本观测（缺失≠0），仅记一条 WARN 协助排障，绝不写入账本。
 				log.Printf("WARN: [server] stream usage without credit uid=%s model=%s (no cost observation)", logfmt.UID8(acct.UID), bareModel)
 			}
-			rc.Close()
 			return
 		}
 		resp, err := upstream.Aggregate(rc)
 		rc.Close()
 		if err != nil {
+			// 上游流内 error 帧：按帧内容施加账号策略（流已读完，非流式路径还没写响应）。
+			var se *upstream.StreamError
+			if errors.As(err, &se) {
+				kind := upstream.Classify(http.StatusBadRequest, se.Frame)
+				if upstream.IsModelRateLimit(se.Frame) {
+					kind = upstream.ErrSoftRate
+				}
+				h.applyErrorPolicy(acct.UID, kind, se.Frame, bareModel, &upstream.Error{Kind: kind, Status: http.StatusOK, Msg: se.Frame})
+				fail(acct.UID)
+				writeOpenAIError(w, http.StatusBadGateway, "upstream_error", se.Message)
+				st.status = http.StatusBadGateway
+				st.detail.ErrorCode = "upstream_error"
+				st.detail.ErrorMessage = se.Message
+				return
+			}
 			// 上游流解析失败：客户端还没看到任何输出，回 502 并告知原因。
 			writeOpenAIError(w, http.StatusBadGateway, "upstream_parse", err.Error())
 			st.status = http.StatusBadGateway
 			return
+		}
+		h.cfg.Pool.NoteSuccess(acct.UID)
+		// 同模型成功清命：清除 modelCooldowns[model]（覆盖 11102 与 6004），并在
+		// 该模型经真实请求成功后撤销旧路径产生的账号级软限流显示；硬冷却/熔断不动。
+		h.cfg.Pool.NoteModelSuccess(acct.UID, bareModel)
+		h.cfg.Pool.ClearSameModelSoftRate(acct.UID)
+		// 粘性跟随最终成功号：本轮成功的账号成为该会话的粘性绑定（覆盖旧绑定）。
+		// 若 sticky 号失败、轮换到别的号成功，这里把会话重绑到新号，多轮对话下一跳不再随机抽。
+		if sessKey != "" && h.cfg.Session != nil {
+			h.cfg.Session.Bind(sessKey, acct.UID)
 		}
 		writeJSON(w, http.StatusOK, resp)
 		st.status = http.StatusOK

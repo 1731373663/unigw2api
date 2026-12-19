@@ -12,6 +12,41 @@ import (
 	"time"
 )
 
+// errorFrameMessage 从上游 error 帧的 error 字段提取可读错误文本。
+func errorFrameMessage(v any) string {
+	switch t := v.(type) {
+	case string:
+		return t
+	case map[string]any:
+		if m, ok := t["message"].(string); ok && m != "" {
+			return m
+		}
+		if raw, err := json.Marshal(t); err == nil {
+			return string(raw)
+		}
+	}
+	if raw, err := json.Marshal(v); err == nil {
+		return string(raw)
+	}
+	return "unknown upstream error"
+}
+
+// IsErrorFrame 报告归一化后的 SSE 帧是否为上游 error 帧（Stream / 聚合 / 各协议
+// 适配层共用判定）。
+func IsErrorFrame(obj map[string]any) bool {
+	_, ok := obj["error"]
+	return ok
+}
+
+// StreamError 表示上游在 HTTP 200 的 SSE 流内返回了 {"error":...} 帧。
+// 帧内容已原样透传给客户端；调用方据 Frame 做错误分类与账号策略。
+type StreamError struct {
+	Frame   string // 上游 error 帧原始 JSON
+	Message string
+}
+
+func (e *StreamError) Error() string { return "upstream stream error: " + e.Message }
+
 // Aggregate 读取完整 SSE 流，聚合 delta.content 为单个 OpenAI chat.completion 响应。
 // 分片/半行由 bufio.Reader.ReadString 处理；遇到 "data: [DONE]" 结束。
 // tool_calls 以流式 delta 到达（按 index 合并：首片带 id/type/name，后续只带 arguments 片段）。
@@ -36,14 +71,19 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 			return nil, err
 		}
 		line = strings.TrimRight(line, "\r\n")
-		if strings.HasPrefix(line, "data: ") {
-			payload := strings.TrimPrefix(line, "data: ")
+		if payload, isData := sseDataPayload(line); isData {
 			if payload == "[DONE]" {
 				// 上游显式结束：停止读取，DONE 之后的任何数据一律忽略。
 				break
 			} else {
 				var chunk map[string]any
 				if json.Unmarshal([]byte(payload), &chunk) == nil {
+					// 上游错误帧（200 SSE 内嵌 {"error":...}）：不能当成有效数据吞掉，
+					// 否则聚合结果是一个空 content 的假成功响应。直接返回错误，由
+					// handler 映射为 502 upstream_parse。
+					if em, ok := chunk["error"]; ok && em != nil {
+						return nil, &StreamError{Frame: payload, Message: errorFrameMessage(em)}
+					}
 					// 有效事件计数：仅 JSON 解析成功的数据帧计入（解析失败沿用静默 continue）。
 					validEvents++
 					if v, ok := chunk["id"].(string); ok && id == "" {
@@ -232,15 +272,26 @@ func stripToolCallNames(obj map[string]any, seen map[int]bool) {
 			if v, ok := tc["index"].(float64); ok {
 				idx = int(v)
 			}
+			fn, _ := tc["function"].(map[string]any)
 			if seen[idx] {
 				// 已发过首片：删除本分片的 name 键（存在即删，幂等）。
-				if fn, _ := tc["function"].(map[string]any); fn != nil {
+				if fn != nil {
 					delete(fn, "name")
 				}
 				continue
 			}
-			// 首现：保留 name 键原样（上游首片通常带非空 name；空 name 也照发，
-			// 与 OpenAI 对「首帧无 name」的容忍一致），随后分片统一删除。
+			// 首现但 name 为空/缺失（上游可能先发 arguments 帧再发 name 帧）：
+			// 不能提前标记 seen，否则后续真正的 name 会被当成重复帧删掉。
+			// 只有带非空 name 的帧才算「已发过 name」；空 name 的键若存在也删掉，
+			// 保持「键缺失=保留旧值」的客户端语义。
+			if fn == nil {
+				continue
+			}
+			name, _ := fn["name"].(string)
+			if name == "" {
+				delete(fn, "name")
+				continue
+			}
 			seen[idx] = true
 		}
 	}
@@ -401,20 +452,30 @@ func Stream(w http.ResponseWriter, r io.Reader) error {
 
 	br := bufio.NewReaderSize(r, 64*1024)
 	validFrames := 0
+	var streamErr error
 readLoop:
 	for {
 		line, err := br.ReadString('\n')
 		trimmed := strings.TrimRight(line, "\r\n")
+		payload, isData := sseDataPayload(trimmed)
 		switch {
-		case strings.HasPrefix(trimmed, "data: [DONE]"):
+		case isData && strings.HasPrefix(payload, "[DONE]"):
 			// 上游显式结束：停止读取，DONE 之后的任何数据（含垃圾帧）一律不再透传。
 			// [DONE] 统一在循环结束后写出，保证恰好一个。
 			break readLoop
-		case strings.HasPrefix(trimmed, "data: "):
-			n, werr := writeFrame(strings.TrimPrefix(trimmed, "data: "))
+		case isData:
+			n, werr := writeFrame(payload)
 			validFrames += n
 			if werr != nil {
 				return werr
+			}
+			// 流内 error 帧（200 SSE 内嵌上游错误，如 6004/审核拦截）：已原样透传给
+			// 客户端；同时记录为错误在流结束时返回，调用方据此不把该请求记为成功。
+			if n > 0 && streamErr == nil {
+				var probe map[string]any
+				if json.Unmarshal([]byte(payload), &probe) == nil && IsErrorFrame(probe) {
+					streamErr = &StreamError{Frame: payload, Message: errorFrameMessage(probe["error"])}
+				}
 			}
 		case trimmed != "":
 			// 注释/其他行：原样透传
@@ -448,5 +509,16 @@ readLoop:
 	if validFrames == 0 {
 		return fmt.Errorf("upstream stream contained no valid data events")
 	}
-	return nil
+	return streamErr
+}
+
+// sseDataPayload 解析一行 SSE 是否为 data 行并返回负载：兼容标准 "data: {...}"
+// 与紧凑 "data:{...}"（空格可选）。非 data 行返回 ok=false。
+func sseDataPayload(line string) (payload string, ok bool) {
+	if !strings.HasPrefix(line, "data:") {
+		return "", false
+	}
+	payload = strings.TrimPrefix(line, "data:")
+	payload = strings.TrimPrefix(payload, " ")
+	return payload, true
 }

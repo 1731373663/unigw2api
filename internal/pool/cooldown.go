@@ -54,6 +54,7 @@ func (p *Pool) Cooldown(uid string, kind CoolKind, d time.Duration, reason strin
 		// 避免上一次模型级限流的模型豁免泄漏到本次**账号级**限流上
 		// （否则换模型请求会错误绕过本次冷却）。
 		e.modelCooldowns = nil
+		e.modelBlockHits = nil
 		p.dirty.Store(true)
 	}
 }
@@ -97,6 +98,7 @@ func (p *Pool) CooldownSoftForModel(uid string, base time.Duration, resetAt time
 			e.coolKind = CoolSoft
 			e.reason = reason
 			e.modelCooldowns = nil
+			e.modelBlockHits = nil
 		}
 		p.dirty.Store(true)
 	}
@@ -127,11 +129,14 @@ func (p *Pool) BlockModelBackoff(uid, model, reason string) {
 		return
 	}
 	now := time.Now()
-	hits := 0
-	if e.modelCooldowns != nil {
-		hits = e.modelCooldowns[model].Hits
+	// Hits 取自不随 prune 删除的 modelBlockHits（见 entry.modelBlockHits 注释）：
+	// modelCooldowns 到期会被 pruneExpiredModelCooldowns 整条 delete，若 Hits 只存在
+	// 该条目里，过期重打时会永远从 1 开始 → 指数退避（6h→12h→24h）永不升级。
+	if e.modelBlockHits == nil {
+		e.modelBlockHits = map[string]int{}
 	}
-	hits++
+	hits := e.modelBlockHits[model] + 1
+	e.modelBlockHits[model] = hits
 	ttl := modelBlockBaseTTL
 	if d := ttl * (1 << uint(min(hits-1, modelBlockShift))); d < modelBlockMaxTTL {
 		ttl = d
@@ -171,6 +176,8 @@ func (p *Pool) BlockModelClear(uid, model string) {
 	if len(e.modelCooldowns) == 0 {
 		e.modelCooldowns = nil
 	}
+	// 该模型实测已通：11102 的退避累计也归零（否则下次再撞从高台阶开始）。
+	delete(e.modelBlockHits, model)
 	p.dirty.Store(true)
 }
 
@@ -216,6 +223,8 @@ func (p *Pool) NoteModelSuccess(uid, model string) {
 	if len(e.modelCooldowns) == 0 {
 		e.modelCooldowns = nil
 	}
+	// 同模型成功：11102 的退避累计同样清零（与 BlockModelClear 同口径）。
+	delete(e.modelBlockHits, model)
 	p.dirty.Store(true)
 }
 
@@ -249,6 +258,7 @@ func (p *Pool) CooldownSoftRate(uid string, base time.Duration, resetAt time.Tim
 		e.coolKind = CoolSoft
 		e.reason = reason
 		e.modelCooldowns = nil // 账号级软冷却：清空模型豁免（切模型不绕过）
+		e.modelBlockHits = nil
 		p.dirty.Store(true)
 	}
 }

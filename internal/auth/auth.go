@@ -20,7 +20,10 @@ import (
 // Auth 是归一化后的账号凭证（来源可以是插件 OAuth 嵌套形或手写扁平形）。
 type Auth struct {
 	// mu 串行化 RefreshToken 写与 SaveAtomic 读，防止并发写回半更新 token。
-	mu sync.Mutex
+	// 另：Realm()/RealmStored() 读 a.realm 走 RLock，BackfillRealm 写 a.realm
+	// 走 Lock——a.realm 在选号热路径被多 goroutine 无锁读，与 backfill 写并发
+	// 会构成 data race（原实现裸写裸读）。
+	mu sync.RWMutex
 
 	AccessToken  string
 	RefreshToken string
@@ -66,11 +69,17 @@ func SetGlobalEnabled(enabled bool) { globalEnabled.Store(enabled) }
 // 否则 "cn"。显式 global 优先于 domain 回落（D1）。
 // 全局开关 SetGlobalEnabled(false) 时恒 "cn"（逃生门：纯 CN 锁定，不影响默认行为）。
 // 空 realm + 空 domain → "cn"（老 CN 凭证零回归）。
+//
+// a.realm/a.Domain 会被 RefreshToken（持 a.mu 写锁）与 BackfillRealm 改写：这里
+// 取 RLock 读快照，与写侧互斥，避免选号热路径的 data race。
 func (a *Auth) Realm() string {
 	if !globalEnabled.Load() {
 		return "cn"
 	}
-	if strings.TrimSpace(a.realm) == "global" || isGlobalDomain(a.Domain) {
+	a.mu.RLock()
+	realm, domain := a.realm, a.Domain
+	a.mu.RUnlock()
+	if strings.TrimSpace(realm) == "global" || isGlobalDomain(domain) {
 		return "global"
 	}
 	return "cn"
@@ -95,7 +104,11 @@ func ResolveRealm(explicit, domain string) string {
 // 注意用 isGlobalDomain(a.Domain) 直接推断，而非 Realm()——Realm() 在逃生门
 // （SetGlobalEnabled(false)）下恒降级 cn，把 global 账号写死成 cn 会永久污染凭证
 // （逃生门是纯 CN 部署的临时锁，不应改写落盘数据）。domain 也为空时写 "cn"（老 CN 凭证）。
+//
+// 写 a.realm 持 a.mu（写锁）：选号热路径的 Realm() 会取 RLock 读，二者互斥。
 func (a *Auth) BackfillRealm() (bool, string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	if strings.TrimSpace(a.realm) != "" {
 		return false, a.realm
 	}
@@ -105,7 +118,11 @@ func (a *Auth) BackfillRealm() (bool, string) {
 }
 
 // RealmStored 直读持久化的 realm 标识（可能为空 = 未 backfill 的旧文件，Realm() 会 fallback）。
-func (a *Auth) RealmStored() string { return a.realm }
+func (a *Auth) RealmStored() string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.realm
+}
 
 // IsGlobal 报告账号是否属于 global realm（= Realm() == "global"）。
 func (a *Auth) IsGlobal() bool { return a.Realm() == "global" }

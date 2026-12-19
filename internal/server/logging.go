@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"unigw2api/internal/logfmt"
 	"unigw2api/internal/metrics"
 )
 
@@ -404,15 +405,13 @@ func countImageInputs(messages []any) int {
 	return n
 }
 
-// uidPrefix 只显示 uid 前 8 位；空 uid 显示 "-"。
+// uidPrefix 只显示 uid 前 8 位；空 uid 显示 "-"。按 UTF-8 边界截断，
+// 避免多字节 uid 被切成非法 UTF-8。
 func uidPrefix(uid string) string {
 	if uid == "" {
 		return "-"
 	}
-	if len(uid) > 8 {
-		return uid[:8]
-	}
-	return uid
+	return logfmt.Truncate(uid, 8)
 }
 
 // logChatRow 打印一行请求级表格日志（直接输出 stdout，无 log 时间戳前缀）。
@@ -422,9 +421,7 @@ func logChatRow(ttfb, total time.Duration, model, mode, uid string, status int, 
 		return
 	}
 	seq := chatSeq.Add(1)
-	if len(model) > 11 {
-		model = model[:11]
-	}
+	model = logfmt.Truncate(model, 11)
 	tokField := "-"
 	tokpsField := "-"
 	if toks >= 0 {

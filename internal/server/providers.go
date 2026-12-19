@@ -29,11 +29,12 @@ func (h *Handler) providerModelList() []map[string]any {
 	if h.cfg.Providers == nil || !h.cfg.Providers.Enabled() {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
 	out := make([]map[string]any, 0)
 	for _, name := range h.cfg.Providers.Names() {
+		// 每个 provider 独立 8s 预算：一个慢供应商不能把后面所有供应商都拖成超时。
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		list, err := h.cfg.Providers.ConfiguredModels(ctx, name)
+		cancel()
 		if err != nil {
 			log.Printf("WARN: [provider] list models provider=%s: %v", name, err)
 			continue
@@ -91,11 +92,17 @@ func (h *Handler) providerChat(w http.ResponseWriter, r *http.Request, body []by
 	st.uid = "provider:" + providerName
 	st.detail.Endpoint = "/" + providerName + "/chat/completions"
 	if err != nil {
+		if rc != nil {
+			_ = rc.Close()
+		}
 		writeOpenAIError(w, http.StatusBadGateway, "provider_error", err.Error())
 		st.status = http.StatusBadGateway
 		st.detail.ErrorCode = "provider_error"
 		st.detail.ErrorMessage = err.Error()
 		return
+	}
+	if rc != nil {
+		defer rc.Close()
 	}
 	if status >= 400 {
 		msg := string(respBody)
@@ -104,7 +111,6 @@ func (h *Handler) providerChat(w http.ResponseWriter, r *http.Request, body []by
 		st.detail.ErrorMessage = msg
 		return
 	}
-	defer rc.Close()
 	if stream {
 		st.status = http.StatusOK
 		stats := newChatStatsReaderSince(rc, st.start)

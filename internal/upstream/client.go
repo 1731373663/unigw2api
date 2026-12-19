@@ -950,8 +950,14 @@ const (
 // 模型级 6004 限流时尝试新路径。后者对齐官方客户端的 /v2 入口，仅在 body
 // 明确为 6004 时触发；普通 429/账号级限流不重复请求。
 func chatFallbackStatus(status int, body string) bool {
-	if status == 404 || status == 405 || status == http.StatusForbidden {
+	if status == 404 || status == 405 {
 		return true
+	}
+	// 403 只有两种形态换路径重试：WAF 无信封拦截页、或明确带 6004 模型级限流。
+	// 其它业务 403（11140 request illegal、11128 内容策略、账号级 403）换路径
+	// 只会再打一次上游，放大请求量并制造 Attempts=2 的假象。
+	if status == http.StatusForbidden {
+		return IsWafBlocked(status, body) || IsModelRateLimit(body)
 	}
 	return status == http.StatusTooManyRequests && IsModelRateLimit(body)
 }

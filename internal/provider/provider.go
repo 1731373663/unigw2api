@@ -294,7 +294,7 @@ func (c *Client) Stream(ctx context.Context, providerName, model string, body []
 	requestBody := body
 	if protocol == "responses" {
 		endpoint = cfg.BaseURL + "/responses"
-		converted, err := chatToResponses(body, model)
+		converted, err := chatToResponses(body, model, declaredEfforts(cfg, model))
 		if err != nil {
 			return nil, 0, nil, err
 		}
@@ -342,22 +342,32 @@ func isEventStream(contentType string) bool {
 	return strings.Contains(strings.ToLower(contentType), "text/event-stream")
 }
 
-func chatToResponses(body []byte, model string) ([]byte, error) {
+func chatToResponses(body []byte, model string, efforts []string) ([]byte, error) {
 	var in map[string]any
 	if err := json.Unmarshal(body, &in); err != nil {
 		return nil, fmt.Errorf("parse chat request: %w", err)
 	}
 	out := map[string]any{"model": model}
 	// 推理档位：Chat 的 reasoning_effort → Responses 的 reasoning.effort。
-	if v, ok := in["reasoning_effort"].(string); ok && strings.TrimSpace(v) != "" {
-		out["reasoning"] = map[string]any{"effort": v}
-	} else if v, ok := in["reasoningEffort"].(string); ok && strings.TrimSpace(v) != "" {
-		out["reasoning"] = map[string]any{"effort": v}
+	// 只有模型声明了 efforts 时才转发，未声明时与 Chat 路径一样剥离，
+	// 避免不接受该字段的上游直接 400。
+	if len(efforts) > 0 {
+		if v, ok := in["reasoning_effort"].(string); ok && strings.TrimSpace(v) != "" {
+			out["reasoning"] = map[string]any{"effort": v}
+		} else if v, ok := in["reasoningEffort"].(string); ok && strings.TrimSpace(v) != "" {
+			out["reasoning"] = map[string]any{"effort": v}
+		} else if v, ok := in["reasoning"].(map[string]any); ok {
+			out["reasoning"] = v
+		}
 	} else if v, ok := in["reasoning"].(map[string]any); ok {
+		// 客户端本来就按 Responses 协议给出 reasoning 对象：原样保留。
 		out["reasoning"] = v
 	}
 	if v, ok := in["stream"]; ok {
 		out["stream"] = v
+	}
+	if v, ok := in["stream_options"]; ok {
+		out["stream_options"] = v
 	}
 	if v, ok := in["temperature"]; ok {
 		out["temperature"] = v
@@ -389,10 +399,16 @@ func chatToResponses(body []byte, model string) ([]byte, error) {
 				}
 				continue
 			}
-			item := map[string]any{"role": role, "content": responsesContent(m["content"])}
 			if role == "tool" {
-				item["type"] = "function_call_output"
-				item["call_id"] = m["tool_call_id"]
+				// tool 消息 → function_call_output：output 是字符串/内容数组，
+				// 不能带 role/content 外壳（Responses 协议不接受 role=tool）。
+				output := toolOutputContent(m["content"])
+				if output != "" {
+					input = append(input, map[string]any{
+						"type": "function_call_output", "call_id": m["tool_call_id"], "output": output,
+					})
+				}
+				continue
 			}
 			if calls, ok := m["tool_calls"].([]any); ok && len(calls) > 0 {
 				for _, rawCall := range calls {
@@ -401,12 +417,22 @@ func chatToResponses(body []byte, model string) ([]byte, error) {
 						continue
 					}
 					fn, _ := call["function"].(map[string]any)
+					args := "{}"
+					if s, ok := fn["arguments"].(string); ok && s != "" {
+						args = s
+					}
 					input = append(input, map[string]any{
-						"type": "function_call", "call_id": call["id"], "name": fn["name"], "arguments": fn["arguments"],
+						"type": "function_call", "call_id": call["id"], "name": fn["name"], "arguments": args,
 					})
 				}
 			}
-			input = append(input, item)
+			content := responsesContent(role, m["content"])
+			// assistant 历史消息 content 为空（只有 tool_calls 的轮次）时不发
+			// role=assistant/content=null 的项：上游通常直接 400。
+			if content == nil {
+				continue
+			}
+			input = append(input, map[string]any{"role": role, "content": content})
 		}
 		if len(instructions) > 0 {
 			out["instructions"] = strings.Join(instructions, "\n\n")
@@ -418,6 +444,9 @@ func chatToResponses(body []byte, model string) ([]byte, error) {
 	}
 	if v, ok := in["tool_choice"]; ok {
 		out["tool_choice"] = v
+	}
+	if v, ok := in["prompt_cache_key"]; ok {
+		out["prompt_cache_key"] = v
 	}
 	return json.Marshal(out)
 }
@@ -435,7 +464,13 @@ func chatToolsToResponses(raw any) any {
 		}
 		if typ, _ := tool["type"].(string); typ == "function" {
 			if fn, ok := tool["function"].(map[string]any); ok {
-				out = append(out, map[string]any{"type": "function", "name": fn["name"], "description": fn["description"], "parameters": fn["parameters"]})
+				converted := map[string]any{"type": "function", "name": fn["name"]}
+				for _, k := range []string{"description", "parameters", "strict"} {
+					if v, ok := fn[k]; ok && v != nil {
+						converted[k] = v
+					}
+				}
+				out = append(out, converted)
 				continue
 			}
 		}
@@ -444,10 +479,20 @@ func chatToolsToResponses(raw any) any {
 	return out
 }
 
-func responsesContent(raw any) any {
+// responsesContent 把 Chat 消息内容转换成 Responses input 内容。
+// assistant 文本要求 output_text，user/其它角色用 input_text；空内容返回 nil
+// （调用方据此跳过该消息项）。
+func responsesContent(role string, raw any) any {
+	textType := "input_text"
+	if role == "assistant" {
+		textType = "output_text"
+	}
 	switch v := raw.(type) {
 	case string:
-		return []any{map[string]any{"type": "input_text", "text": v}}
+		if v == "" {
+			return nil
+		}
+		return []any{map[string]any{"type": textType, "text": v}}
 	case []any:
 		out := make([]any, 0, len(v))
 		for _, partRaw := range v {
@@ -457,17 +502,60 @@ func responsesContent(raw any) any {
 			}
 			typ, _ := part["type"].(string)
 			switch typ {
-			case "text":
-				out = append(out, map[string]any{"type": "input_text", "text": part["text"]})
+			case "text", "input_text", "output_text":
+				if text, ok := part["text"].(string); ok {
+					out = append(out, map[string]any{"type": textType, "text": text})
+				}
 			case "image_url":
 				out = append(out, map[string]any{"type": "input_image", "image_url": part["image_url"]})
 			default:
 				out = append(out, part)
 			}
 		}
+		if len(out) == 0 {
+			return nil
+		}
 		return out
 	default:
-		return raw
+		return nil
+	}
+}
+
+// toolOutputContent 把 Chat tool 消息的 content 转成 function_call_output.output。
+func toolOutputContent(raw any) any {
+	switch v := raw.(type) {
+	case string:
+		if v == "" {
+			return "{}"
+		}
+		return v
+	case []any:
+		parts := make([]any, 0, len(v))
+		for _, partRaw := range v {
+			part, _ := partRaw.(map[string]any)
+			if part == nil {
+				continue
+			}
+			if typ, _ := part["type"].(string); typ == "text" || typ == "input_text" || typ == "output_text" {
+				if text, ok := part["text"].(string); ok {
+					parts = append(parts, map[string]any{"type": "input_text", "text": text})
+				}
+			} else {
+				parts = append(parts, part)
+			}
+		}
+		if len(parts) > 0 {
+			return parts
+		}
+		return "{}"
+	default:
+		if raw == nil {
+			return "{}"
+		}
+		if raw, err := json.Marshal(raw); err == nil {
+			return string(raw)
+		}
+		return "{}"
 	}
 }
 
@@ -492,6 +580,16 @@ func contentText(raw any) string {
 	}
 }
 
+type toolCallStreamState struct {
+	index   int
+	itemID  string
+	callID  string
+	name    string
+	emitted bool // 是否已发出带 index/id/name 的首片
+	args    strings.Builder
+	sentArg int // 已发出的参数字节数（含首片里夹带的缓冲参数）
+}
+
 type responsesToChatReader struct {
 	src     io.ReadCloser
 	rd      *bufio.Reader
@@ -500,53 +598,86 @@ type responsesToChatReader struct {
 	buf     bytes.Buffer
 	id      string
 	created int64
+
+	toolByItem map[string]*toolCallStreamState
+	toolOrder  []*toolCallStreamState
+	nextIndex  int
+	sawTool    bool
+	sawFinish  bool
+	errored    bool
 }
 
 func newResponsesToChatReader(src io.ReadCloser, model string) io.ReadCloser {
-	return &responsesToChatReader{src: src, rd: bufio.NewReaderSize(src, 64*1024), created: time.Now().Unix(), id: fmt.Sprintf("chatcmpl-provider-%d", time.Now().UnixNano()), model: model}
+	return &responsesToChatReader{
+		src: src, rd: bufio.NewReaderSize(src, 64*1024), created: time.Now().Unix(),
+		id: fmt.Sprintf("chatcmpl-provider-%d", time.Now().UnixNano()), model: model,
+		toolByItem: map[string]*toolCallStreamState{},
+	}
+}
+
+// responsesStreamEvent 覆盖 Responses 流式事件里我们关心到的全部字段。
+type responsesStreamEvent struct {
+	Type        string `json:"type"`
+	Delta       string `json:"delta"`
+	ItemID      string `json:"item_id"`
+	OutputIndex *int   `json:"output_index"`
+	Item        *struct {
+		ID      string `json:"id"`
+		Type    string `json:"type"`
+		CallID  string `json:"call_id"`
+		Name    string `json:"name"`
+		Args    string `json:"arguments"`
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+		Summary []struct {
+			Text string `json:"text"`
+		} `json:"summary"`
+	} `json:"item"`
+	Response *struct {
+		Usage map[string]any `json:"usage"`
+		Error *struct {
+			Message string `json:"message"`
+			Code    string `json:"code"`
+		} `json:"error"`
+		Output []struct {
+			ID      string `json:"id"`
+			Type    string `json:"type"`
+			CallID  string `json:"call_id"`
+			Name    string `json:"name"`
+			Args    string `json:"arguments"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+			Summary []struct {
+				Text string `json:"text"`
+			} `json:"summary"`
+		} `json:"output"`
+	} `json:"response"`
+	Message string `json:"message"`
+	Code    string `json:"code"`
 }
 
 func (r *responsesToChatReader) Read(p []byte) (int, error) {
 	for r.buf.Len() == 0 && !r.done {
 		line, err := r.rd.ReadString('\n')
 		line = strings.TrimRight(line, "\r\n")
-		if strings.HasPrefix(line, "data: ") {
-			payload := strings.TrimPrefix(line, "data: ")
+		if strings.HasPrefix(line, "data:") {
+			payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 			if payload == "[DONE]" {
-				r.done = true
+				r.finishStream()
 				break
 			}
-			var ev struct {
-				Type   string         `json:"type"`
-				Delta  string         `json:"delta"`
-				Text   string         `json:"text"`
-				ItemID string         `json:"item_id"`
-				Name   string         `json:"name"`
-				CallID string         `json:"call_id"`
-				Args   string         `json:"arguments"`
-				Usage  map[string]any `json:"usage"`
-			}
+			var ev responsesStreamEvent
 			if json.Unmarshal([]byte(payload), &ev) == nil {
-				switch ev.Type {
-				case "response.output_text.delta":
-					r.writeDelta(ev.Delta, nil)
-				case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
-					r.writeReasoningDelta(ev.Delta)
-				case "response.function_call_arguments.delta":
-					r.writeToolDelta(ev.ItemID, ev.Name, ev.CallID, ev.Args)
-				case "response.output_text.done":
-					if ev.Text != "" {
-						r.writeDelta("", nil)
-					}
-				case "response.completed":
-					r.writeUsage(ev.Usage)
-					r.done = true
-				}
+				r.handleEvent(&ev)
 			}
 		}
 		if err != nil {
 			if err == io.EOF {
-				r.done = true
+				r.finishStream()
 				break
 			}
 			return 0, err
@@ -562,6 +693,200 @@ func (r *responsesToChatReader) Read(p []byte) (int, error) {
 }
 
 func (r *responsesToChatReader) Close() error { return r.src.Close() }
+
+func (r *responsesToChatReader) handleEvent(ev *responsesStreamEvent) {
+	switch ev.Type {
+	case "response.output_text.delta":
+		if ev.Delta != "" {
+			r.writeDelta(ev.Delta, nil)
+		}
+	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta", "response.reasoning.delta":
+		if ev.Delta != "" {
+			r.writeReasoningDelta(ev.Delta)
+		}
+	case "response.output_item.added", "response.output_item.done":
+		if ev.Item == nil {
+			return
+		}
+		switch ev.Item.Type {
+		case "function_call":
+			st := r.toolState(ev.Item.ID, ev.Item.CallID, ev.OutputIndex)
+			if ev.Item.CallID != "" {
+				st.callID = ev.Item.CallID
+			}
+			if ev.Item.Name != "" {
+				st.name = ev.Item.Name
+			}
+			// done 事件带完整 arguments：只在尚未起手且未收到任何 delta 时才补齐，
+			// 避免和已转发的 delta 参数重复拼接。
+			if ev.Type == "response.output_item.done" && ev.Item.Args != "" && st.args.Len() == 0 && !st.emitted {
+				st.args.WriteString(ev.Item.Args)
+			}
+			r.emitToolStart(st)
+			r.flushToolArgs(st)
+		case "reasoning":
+			// 非流式风格只给 done item 的情况（部分上游不逐段发 delta）。
+			if ev.Type == "response.output_item.done" {
+				for _, part := range ev.Item.Summary {
+					if part.Text != "" {
+						r.writeReasoningDelta(part.Text)
+					}
+				}
+			}
+		}
+	case "response.function_call_arguments.delta":
+		if ev.Delta == "" {
+			return
+		}
+		st := r.toolState(ev.ItemID, "", ev.OutputIndex)
+		st.args.WriteString(ev.Delta)
+		if st.emitted {
+			r.flushToolArgs(st)
+		}
+	case "response.function_call_arguments.done":
+		if ev.Delta == "" {
+			return
+		}
+		st := r.toolState(ev.ItemID, "", ev.OutputIndex)
+		if st.args.Len() == 0 {
+			st.args.WriteString(ev.Delta)
+			if st.emitted {
+				r.flushToolArgs(st)
+			}
+		}
+	case "response.completed":
+		var usage map[string]any
+		if ev.Response != nil {
+			r.ensureFinalOutputFromResponse(ev)
+			if ev.Response.Usage != nil {
+				usage = responsesUsageToChat(ev.Response.Usage)
+			}
+		}
+		r.finishStreamWithUsage(usage)
+	case "response.failed", "response.error", "error":
+		msg := "upstream response failed"
+		if ev.Response != nil && ev.Response.Error != nil && ev.Response.Error.Message != "" {
+			msg = ev.Response.Error.Message
+		} else if ev.Message != "" {
+			msg = ev.Message
+		}
+		r.writeError(msg, ev.Code)
+		r.errored = true
+		r.finishStream()
+	}
+}
+
+// ensureFinalOutputFromResponse 处理只在 response.completed 里带完整 output
+// 的上游（没有逐 item 的 delta 事件）：此时把 output 里的内容补发出去。
+func (r *responsesToChatReader) ensureFinalOutputFromResponse(ev *responsesStreamEvent) {
+	if ev.Response == nil || len(ev.Response.Output) == 0 {
+		return
+	}
+	// 只有当流里重来没有发过任何 tool 事件且没有 tool 状态时才回放，避免重复。
+	for _, item := range ev.Response.Output {
+		switch item.Type {
+		case "function_call":
+			if _, seen := r.toolByItem[item.ID]; seen {
+				continue
+			}
+			st := r.toolState(item.ID, item.CallID, nil)
+			st.name = item.Name
+			st.args.WriteString(item.Args)
+			r.emitToolStart(st)
+			r.flushToolArgs(st)
+		case "message":
+			// 文本只在从未发过 content 时补发；这里没有计数器，忽略以防重复，
+			// 常规上游都会发 output_text.delta。
+		case "reasoning":
+			// 同上：reasoning delta 已逐段转发。
+		}
+	}
+}
+
+// toolState 取或创建某个 function_call item 的流式状态。
+// 优先按 item_id 关联；没有 item_id 时退到 output_index 键。
+func (r *responsesToChatReader) toolState(itemID, callID string, outputIndex *int) *toolCallStreamState {
+	key := itemID
+	if key == "" && callID != "" {
+		key = "call:" + callID
+	}
+	if key == "" && outputIndex != nil {
+		key = fmt.Sprintf("idx:%d", *outputIndex)
+	}
+	if st, ok := r.toolByItem[key]; ok {
+		return st
+	}
+	st := &toolCallStreamState{index: r.nextIndex, itemID: itemID, callID: callID}
+	r.nextIndex++
+	r.toolByItem[key] = st
+	r.toolOrder = append(r.toolOrder, st)
+	r.sawTool = true
+	return st
+}
+
+// emitToolStart 首次为某个 tool call 发出带 index/id/name/type 的起手帧。
+func (r *responsesToChatReader) emitToolStart(st *toolCallStreamState) {
+	if st.emitted {
+		return
+	}
+	id := firstNonEmpty(st.callID, st.itemID)
+	if id == "" {
+		id = fmt.Sprintf("call_%d", st.index)
+	}
+	call := map[string]any{
+		"index": st.index, "id": id, "type": "function",
+		"function": map[string]any{"name": st.name, "arguments": ""},
+	}
+	r.writeToolChunk(call)
+	st.emitted = true
+}
+
+// flushToolArgs 把尚未发出的参数缓冲作为增量帧发出。
+func (r *responsesToChatReader) flushToolArgs(st *toolCallStreamState) {
+	if !st.emitted {
+		return
+	}
+	full := st.args.String()
+	if len(full) <= st.sentArg {
+		return
+	}
+	delta := full[st.sentArg:]
+	st.sentArg = len(full)
+	r.writeToolChunk(map[string]any{
+		"index": st.index, "function": map[string]any{"arguments": delta},
+	})
+}
+
+// finishStream 结束前补发尚未起手的 tool call（只有参数没有 added 的畸形流），
+// 再写带 finish_reason 的收尾帧。幂等。
+func (r *responsesToChatReader) finishStream() {
+	r.finishStreamWithUsage(nil)
+}
+
+func (r *responsesToChatReader) finishStreamWithUsage(usage map[string]any) {
+	if r.done {
+		return
+	}
+	for _, st := range r.toolOrder {
+		if !st.emitted {
+			r.emitToolStart(st)
+		}
+		r.flushToolArgs(st)
+	}
+	if !r.sawFinish && !r.errored {
+		finish := "stop"
+		if r.sawTool {
+			finish = "tool_calls"
+		}
+		r.writeFinish(finish)
+	}
+	// usage 帧在 finish 帧之后写出（Chat SSE 惯例：带 finish_reason 的 choice 先到，
+	// 末尾空 choices 的 usage 帧收尾）。
+	if usage != nil {
+		r.writeUsage(usage)
+	}
+	r.done = true
+}
 
 func (r *responsesToChatReader) writeReasoningDelta(text string) {
 	chunk := map[string]any{"id": r.id, "object": "chat.completion.chunk", "created": r.created, "model": r.model, "choices": []any{map[string]any{"index": 0, "delta": map[string]any{"reasoning_content": text}, "finish_reason": nil}}}
@@ -582,10 +907,29 @@ func (r *responsesToChatReader) writeDelta(text string, usage map[string]any) {
 	r.buf.WriteString("\n\n")
 }
 
-func (r *responsesToChatReader) writeToolDelta(itemID, name, callID, args string) {
-	call := map[string]any{"index": 0, "id": firstNonEmpty(callID, itemID), "type": "function", "function": map[string]any{"name": name, "arguments": args}}
+func (r *responsesToChatReader) writeToolChunk(call map[string]any) {
 	chunk := map[string]any{"id": r.id, "object": "chat.completion.chunk", "created": r.created, "model": r.model, "choices": []any{map[string]any{"index": 0, "delta": map[string]any{"tool_calls": []any{call}}, "finish_reason": nil}}}
 	raw, _ := json.Marshal(chunk)
+	r.buf.WriteString("data: ")
+	r.buf.Write(raw)
+	r.buf.WriteString("\n\n")
+}
+
+func (r *responsesToChatReader) writeFinish(finish string) {
+	r.sawFinish = true
+	chunk := map[string]any{"id": r.id, "object": "chat.completion.chunk", "created": r.created, "model": r.model, "choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": finish}}}
+	raw, _ := json.Marshal(chunk)
+	r.buf.WriteString("data: ")
+	r.buf.Write(raw)
+	r.buf.WriteString("\n\n")
+}
+
+func (r *responsesToChatReader) writeError(message, code string) {
+	if code == "" {
+		code = "upstream_error"
+	}
+	frame := map[string]any{"error": map[string]any{"message": message, "type": "upstream_error", "code": code}}
+	raw, _ := json.Marshal(frame)
 	r.buf.WriteString("data: ")
 	r.buf.Write(raw)
 	r.buf.WriteString("\n\n")
@@ -601,6 +945,58 @@ func (r *responsesToChatReader) writeUsage(usage map[string]any) {
 	r.buf.Write(raw)
 	r.buf.WriteString("\n\n")
 }
+
+// responsesUsageToChat 把 Responses 的 usage（input_tokens/output_tokens 及
+// *_tokens_details）转换成 Chat Completions 的 usage 字段，并保留原字段供
+// 只认 Responses 形态的调用方读取。
+func responsesUsageToChat(u map[string]any) map[string]any {
+	prompt := firstInt(u["input_tokens"], u["prompt_tokens"])
+	completion := firstInt(u["output_tokens"], u["completion_tokens"])
+	total := firstInt(u["total_tokens"])
+	if total == 0 {
+		total = prompt + completion
+	}
+	out := map[string]any{
+		"prompt_tokens":     prompt,
+		"completion_tokens": completion,
+		"total_tokens":      total,
+	}
+	if d, ok := u["input_tokens_details"].(map[string]any); ok {
+		if cached, ok := d["cached_tokens"]; ok {
+			out["prompt_tokens_details"] = map[string]any{"cached_tokens": cached}
+		}
+	}
+	if d, ok := u["output_tokens_details"].(map[string]any); ok {
+		details := map[string]any{}
+		if rt, ok := d["reasoning_tokens"]; ok {
+			details["reasoning_tokens"] = rt
+		}
+		if len(details) > 0 {
+			out["completion_tokens_details"] = details
+		}
+	}
+	return out
+}
+
+// firstInt 依次取第一个可转成整数的值（JSON number 或数字字符串）。
+func firstInt(values ...any) int64 {
+	for _, v := range values {
+		switch n := v.(type) {
+		case float64:
+			return int64(n)
+		case int64:
+			return n
+		case int:
+			return int64(n)
+		case json.Number:
+			if i, err := n.Int64(); err == nil {
+				return i
+			}
+		}
+	}
+	return 0
+}
+
 func responsesToChat(raw []byte, model string) ([]byte, error) {
 	var env struct {
 		ID     string `json:"id"`
@@ -619,10 +1015,16 @@ func responsesToChat(raw []byte, model string) ([]byte, error) {
 			} `json:"summary"`
 		} `json:"output"`
 		Usage map[string]any `json:"usage"`
+		Error *struct {
+			Message string `json:"message"`
+			Code    string `json:"code"`
+		} `json:"error"`
 	}
-	// Normalize the optional models URL. Some GUI/config writers emit "<nil>" for an absent value.
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return nil, fmt.Errorf("parse responses response: %w", err)
+	}
+	if env.Error != nil && env.Error.Message != "" {
+		return nil, fmt.Errorf("responses error: %s", env.Error.Message)
 	}
 	var text strings.Builder
 	var reasoning strings.Builder
@@ -631,6 +1033,9 @@ func responsesToChat(raw []byte, model string) ([]byte, error) {
 		switch item.Type {
 		case "reasoning":
 			for _, part := range item.Summary {
+				if reasoning.Len() > 0 && part.Text != "" {
+					reasoning.WriteString("\n")
+				}
 				reasoning.WriteString(part.Text)
 			}
 		case "message":
@@ -640,19 +1045,25 @@ func responsesToChat(raw []byte, model string) ([]byte, error) {
 				}
 			}
 		case "function_call":
-			calls = append(calls, map[string]any{"id": item.CallID, "type": "function", "function": map[string]any{"name": item.Name, "arguments": item.Args}})
+			args := item.Args
+			if args == "" {
+				args = "{}"
+			}
+			calls = append(calls, map[string]any{"id": item.CallID, "type": "function", "function": map[string]any{"name": item.Name, "arguments": args}})
 		}
 	}
 	message := map[string]any{"role": "assistant", "content": text.String()}
 	if reasoning.Len() > 0 {
 		message["reasoning_content"] = reasoning.String()
 	}
+	finish := "stop"
 	if len(calls) > 0 {
 		message["tool_calls"] = calls
+		finish = "tool_calls"
 	}
-	resp := map[string]any{"id": env.ID, "object": "chat.completion", "model": firstNonEmpty(env.Model, model), "choices": []any{map[string]any{"index": 0, "message": message, "finish_reason": "stop"}}}
+	resp := map[string]any{"id": env.ID, "object": "chat.completion", "model": firstNonEmpty(env.Model, model), "choices": []any{map[string]any{"index": 0, "message": message, "finish_reason": finish}}}
 	if env.Usage != nil {
-		resp["usage"] = env.Usage
+		resp["usage"] = responsesUsageToChat(env.Usage)
 	}
 	return json.Marshal(resp)
 }

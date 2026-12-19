@@ -324,6 +324,11 @@ func (s *Scheduler) CheckinAll() ([]CheckinOutcome, error) {
 					continue
 				}
 			} else {
+				// 刷新成功 → 清连续 12153 计数（state.go:50 约定：refresh 成功即证明
+				// session 未死，与 NoteSuccess/ClearSessionDead 同口径）。此前只有
+				// RunKeepaliveNow 的刷新成功清计数，CheckinAll 的预刷新成功漏清，
+				// 12153 失败与刷新成功交替时计数可累到阈值误禁用。
+				s.cfg.Pool.ClearSessionDead(st.UID)
 				a.BackfillRealm() // 老 auth 空 realm → 落盘前补标识（幂等：已有不动）
 				if err := a.SaveAtomic(); err != nil {
 					// 刷新成功但落盘失败：重启会用旧 token，必须暴露。

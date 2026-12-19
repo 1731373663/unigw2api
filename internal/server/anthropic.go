@@ -183,6 +183,11 @@ func anthropicToChat(body []byte) ([]byte, *anthropicRequest, error) {
 		return nil, nil, fmt.Errorf("missing required field: model")
 	}
 	chat := map[string]any{"model": anthropicModelName(req.Model), "max_tokens": anthropicMaxTokens(req.MaxTokens), "stream": req.Stream}
+	if len(req.Metadata) > 0 {
+		// Anthropic metadata.user_id 常被 Claude Code 用来标记用户/会话：透传 metadata
+		// 让下游 session.ExtractKey 能取到 user_id 做粘性聚合。
+		chat["metadata"] = req.Metadata
+	}
 	if req.Temperature != nil {
 		chat["temperature"] = *req.Temperature
 	}
@@ -199,9 +204,16 @@ func anthropicToChat(body []byte) ([]byte, *anthropicRequest, error) {
 	for _, msg := range req.Messages {
 		role := msg.Role
 		if role == "assistant" {
+			// content 可能是纯字符串（Anthropic 允许）：按文本处理，不能解成 blocks 后丢光。
+			var asString string
+			if json.Unmarshal(msg.Content, &asString) == nil {
+				messages = append(messages, map[string]any{"role": "assistant", "content": asString})
+				continue
+			}
 			var blocks []map[string]any
 			_ = json.Unmarshal(msg.Content, &blocks)
 			var text strings.Builder
+			var thinking strings.Builder
 			calls := make([]any, 0)
 			for _, block := range blocks {
 				switch block["type"] {
@@ -209,11 +221,22 @@ func anthropicToChat(body []byte) ([]byte, *anthropicRequest, error) {
 					if v, _ := block["text"].(string); v != "" {
 						text.WriteString(v)
 					}
+				case "thinking", "redacted_thinking":
+					// Anthropic 历史里的 thinking block 是思维链回传载体；多轮工具循环
+					// 不回传 reasoning_content 会触发上游 11155。
+					if v, _ := block["thinking"].(string); v != "" {
+						thinking.WriteString(v)
+					}
 				case "tool_use":
 					id, _ := block["id"].(string)
 					name, _ := block["name"].(string)
-					input, _ := json.Marshal(block["input"])
-					calls = append(calls, map[string]any{"id": id, "type": "function", "function": map[string]any{"name": name, "arguments": string(input)}})
+					args := "{}"
+					if input, ok := block["input"]; ok && input != nil {
+						if raw, err := json.Marshal(input); err == nil && len(raw) > 0 {
+							args = string(raw)
+						}
+					}
+					calls = append(calls, map[string]any{"id": id, "type": "function", "function": map[string]any{"name": name, "arguments": args}})
 				}
 			}
 			out := map[string]any{"role": "assistant"}
@@ -221,6 +244,11 @@ func anthropicToChat(body []byte) ([]byte, *anthropicRequest, error) {
 				out["content"] = text.String()
 			} else {
 				out["content"] = nil
+			}
+			if thinking.Len() > 0 {
+				out["reasoning_content"] = thinking.String()
+			} else if len(calls) > 0 {
+				out["reasoning_content"] = "continued tool use"
 			}
 			if len(calls) > 0 {
 				out["tool_calls"] = calls
@@ -232,14 +260,25 @@ func anthropicToChat(body []byte) ([]byte, *anthropicRequest, error) {
 		var blocks []map[string]any
 		if json.Unmarshal(msg.Content, &blocks) == nil {
 			hasToolResult := false
+			var extraText strings.Builder
 			for _, block := range blocks {
-				if t, _ := block["type"].(string); t == "tool_result" {
+				switch t, _ := block["type"].(string); t {
+				case "tool_result":
 					hasToolResult = true
 					id, _ := block["tool_use_id"].(string)
 					messages = append(messages, map[string]any{"role": "tool", "tool_call_id": id, "content": anthropicToolResultContent(rawJSON(block["content"]))})
+				case "text":
+					// 同一条 user 消息里 tool_result 之外的 text 不能丢：工具结果之后
+					// 作为单独的 user 消息保留。
+					if v, _ := block["text"].(string); v != "" {
+						extraText.WriteString(v)
+					}
 				}
 			}
 			if hasToolResult {
+				if extraText.Len() > 0 {
+					messages = append(messages, map[string]any{"role": "user", "content": extraText.String()})
+				}
 				continue
 			}
 		}
@@ -357,22 +396,25 @@ func anthropicNonStream(w http.ResponseWriter, meta *anthropicRequest, rec *resp
 }
 
 type anthropicStreamProxy struct {
-	dest      http.ResponseWriter
-	fl        http.Flusher
-	meta      *anthropicRequest
-	buf       bytes.Buffer
-	status    int
-	started   bool
-	textOpen  bool
-	textIndex int
-	text      strings.Builder
-	nextIndex int
-	callIndex map[int]int
-	callOrder []int
-	calls     map[int]*responsesCall
-	usage     *UsageDetail
-	finish    string
-	errMsg    string
+	dest       http.ResponseWriter
+	fl         http.Flusher
+	meta       *anthropicRequest
+	buf        bytes.Buffer
+	status     int
+	started    bool
+	textOpen   bool
+	textIndex  int
+	text       strings.Builder
+	thinkOpen  bool
+	thinkIndex int
+	think      strings.Builder
+	nextIndex  int
+	callIndex  map[int]int
+	callOrder  []int
+	calls      map[int]*responsesCall
+	usage      *UsageDetail
+	finish     string
+	errMsg     string
 }
 
 func newAnthropicStreamProxy(dest http.ResponseWriter, meta *anthropicRequest) *anthropicStreamProxy {
@@ -411,16 +453,16 @@ func (p *anthropicStreamProxy) emit(event string, data map[string]any) {
 func (p *anthropicStreamProxy) drain() {
 	for {
 		raw := p.buf.String()
-		idx := strings.Index(raw, "\n\n")
+		idx, sepLen := nextSSEFrameSep(raw)
 		if idx < 0 {
 			return
 		}
 		frame := strings.TrimSpace(raw[:idx])
-		p.buf.Next(idx + 2)
-		if !strings.HasPrefix(frame, "data: ") {
+		p.buf.Next(idx + sepLen)
+		payload, ok := sseFrameDataPayload(frame)
+		if !ok {
 			continue
 		}
-		payload := strings.TrimPrefix(frame, "data: ")
 		if payload == "[DONE]" {
 			return
 		}
@@ -439,6 +481,16 @@ func (p *anthropicStreamProxy) start() {
 	h.Set("X-Accel-Buffering", "no")
 	p.emit("message_start", map[string]any{"type": "message_start", "message": map[string]any{"id": "msg_" + responsesNewID("anthropic"), "type": "message", "role": "assistant", "model": p.meta.Model, "content": []any{}, "stop_reason": nil, "stop_sequence": nil, "usage": map[string]any{"input_tokens": 0, "output_tokens": 0}}})
 }
+func (p *anthropicStreamProxy) openThinking() {
+	if p.thinkOpen {
+		return
+	}
+	p.start()
+	p.thinkOpen = true
+	p.thinkIndex = p.allocIndex()
+	p.emit("content_block_start", map[string]any{"type": "content_block_start", "index": p.thinkIndex, "content_block": map[string]any{"type": "thinking", "thinking": ""}})
+}
+
 func (p *anthropicStreamProxy) openText() {
 	if p.textOpen {
 		return
@@ -474,6 +526,12 @@ func (p *anthropicStreamProxy) handle(payload string) {
 	delta, _ := c["delta"].(map[string]any)
 	if delta == nil {
 		return
+	}
+	if v, _ := delta["reasoning_content"].(string); v != "" {
+		// 流式补 thinking block（非流式路径已有，此前流式缺 thinking 导致客户端看不到思考过程）。
+		p.openThinking()
+		p.think.WriteString(v)
+		p.emit("content_block_delta", map[string]any{"type": "content_block_delta", "index": p.thinkIndex, "delta": map[string]any{"type": "thinking_delta", "thinking": v}})
 	}
 	if v, _ := delta["content"].(string); v != "" {
 		p.openText()
@@ -539,6 +597,10 @@ func anthropicStreamErrorMessage(v any) string {
 }
 
 func (p *anthropicStreamProxy) closeContentBlocks() {
+	if p.thinkOpen {
+		p.emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": p.thinkIndex})
+		p.thinkOpen = false
+	}
 	if p.textOpen {
 		p.emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": p.textIndex})
 		p.textOpen = false

@@ -442,8 +442,10 @@ func TestReenableClearsCoolingNotBreaker(t *testing.T) {
 	p.NoteError("u1") // 触发熔断（fails→阈值1→fails=0, retryCount=1, breakerUntil 非零）
 	p.ReenableIfCredits("u1", 500)
 	st, _ := p.Status("u1")
-	if st.Reason != "" || st.Credits != 500 {
-		t.Errorf("signin should clear reason + set credits=500: %+v", st)
+	// signin 清的是「余额不足」冷却域 reason；breaker 仍在 → 新口径 reason 报
+	// breakerReason（而非旧断言 ""：旧 statusOf 对 breaker-only 误报 hard_credit/空）。
+	if st.Reason != breakerReason || st.CoolKind != "breaker" || st.Credits != 500 {
+		t.Errorf("signin should clear cooling reason + set credits=500 (breaker-only status): %+v", st)
 	}
 	if st.Until != (time.Time{}) {
 		t.Errorf("signin should clear hard-cooling until: %+v", st.Until)

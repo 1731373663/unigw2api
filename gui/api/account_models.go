@@ -22,6 +22,10 @@ func (s *Server) handleAccountModels(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAccountModelSettingsPut(w http.ResponseWriter, r *http.Request) {
+	if err := s.svc.EnsureWritable(); err != nil {
+		writeError(w, err)
+		return
+	}
 	uid := strings.TrimSpace(r.PathValue("uid"))
 	if uid == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "uid 不能为空"})

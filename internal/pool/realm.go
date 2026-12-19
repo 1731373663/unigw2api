@@ -21,12 +21,12 @@ func (p *Pool) PickExcludingForRealm(tried map[string]bool, reqModel, realm stri
 // （model=""）语义锚点测试。
 // realm=="" 退化为 AvailableUIDs（现状语义）。
 func (p *Pool) AvailableUIDsForRealm(realm string) []string {
-	return p.availableUIDsLocked(realm, func(e *entry, now time.Time) bool { return e.healthy(now) })
+	return p.availableUIDsLocked(realm, "", func(e *entry, now time.Time) bool { return e.healthy(now) })
 }
 
 // AvailableUIDsForModelRealm 同 AvailableUIDsForModel，但仅返回 Realm()==realm 的账号
-// （6004 模型豁免照常生效）。realm=="" 退化为 AvailableUIDsForModel。
+// （6004 模型豁免照常生效，modelAllowed 过滤同 pick 口径）。realm=="" 退化为 AvailableUIDsForModel。
 func (p *Pool) AvailableUIDsForModelRealm(model, realm string) []string {
-	return p.availableUIDsLocked(realm,
+	return p.availableUIDsLocked(realm, model,
 		func(e *entry, now time.Time) bool { return e.healthyForModel(now, model) })
 }
