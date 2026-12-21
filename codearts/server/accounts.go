@@ -72,8 +72,13 @@ func (h *Handler) adminDelete(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusInternalServerError, "delete_error", err.Error())
 		return
 	}
-	path, err := filepath.Abs(acct.Auth.Path)
-	if err != nil || filepath.Dir(path) != base || !strings.HasPrefix(filepath.Base(path), "codearts-") {
+	authz := acct.AuthSnapshot()
+	if authz == nil {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_path", fmt.Sprintf("account %s has no auth", input.UID))
+		return
+	}
+	path, err := filepath.Abs(authz.PathSnapshot())
+	if err != nil || path == "" || filepath.Dir(path) != base || !strings.HasPrefix(filepath.Base(path), "codearts-") {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_path", fmt.Sprintf("account %s has no managed credential file", input.UID))
 		return
 	}

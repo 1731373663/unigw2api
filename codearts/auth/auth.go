@@ -1,9 +1,10 @@
-// Package auth manages CodeArts credentials in auths/codearts-{user_id}.json.
+// Package auth 管理 auths/ 目录下的 CodeArts 凭证文件 codearts-{user_id}.json。
 package auth
 
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,7 +35,7 @@ type Auth struct {
 	// （刷新时退化为临时密钥，仅在服务端不校验绑定时可用）。
 	DPoPPrivateKey map[string]string `json:"dpop_private_key,omitempty"`
 
-	Path string `json:"-"`
+	path string
 	mu   sync.Mutex
 }
 
@@ -111,10 +112,28 @@ func New(userID, userName, domainID, token, ak, sk, expiration, refreshToken, co
 	return a
 }
 
-// FileName 返回 auth 文件名。
+// UserIDSnapshot 线程安全地返回 UserID。
+func (a *Auth) UserIDSnapshot() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.UserID
+}
+
+// PathSnapshot 线程安全地返回持久化文件路径。
+func (a *Auth) PathSnapshot() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.path
+}
+
+// FileName 返回 auth 文件名（清理路径分隔符和相对跳转字符）。
 func (a *Auth) FileName() string {
-	id := strings.NewReplacer("/", "_", "\\", "_", ":", "_").Replace(a.UserID)
-	if id == "" {
+	id := strings.TrimSpace(a.UserIDSnapshot())
+	id = strings.ReplaceAll(id, "/", "_")
+	id = strings.ReplaceAll(id, "\\", "_")
+	id = strings.ReplaceAll(id, string(filepath.Separator), "_")
+	id = strings.ReplaceAll(id, "..", "_")
+	if id == "" || id == "." {
 		id = "unknown"
 	}
 	return fmt.Sprintf("codearts-%s.json", id)
@@ -160,7 +179,7 @@ func (a *Auth) UpdateCredentials(token, accessKeyID, secretAccessKey, expiration
 		a.RefreshToken = refreshToken
 	}
 	a.UpdatedAt = time.Now().Unix()
-	return saveLocked(a.Path, a)
+	return saveLocked(a.path, a)
 }
 
 // UpdateIdentity 回填登录身份字段（WebUI 回调可能拿不到 user_id/user_name）。
@@ -177,13 +196,13 @@ func (a *Auth) UpdateIdentity(userID, userName, domainID string) error {
 		a.DomainID = domainID
 	}
 	a.UpdatedAt = time.Now().Unix()
-	return saveLocked(a.Path, a)
+	return saveLocked(a.path, a)
 }
 
 // SetPathAndSave 设置落盘路径并写出（WebUI 登录在拿到身份后才能确定文件名）。
 func (a *Auth) SetPathAndSave(path string) error {
 	a.mu.Lock()
-	a.Path = path
+	a.path = path
 	a.mu.Unlock()
 	return a.Save()
 }
@@ -220,28 +239,17 @@ func (a *Auth) ExpiringSoon(within time.Duration) bool {
 func (a *Auth) Save() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return saveLocked(a.Path, a)
+	return saveLocked(a.path, a)
 }
 
 // SetPath 设置文件路径（LoadDir 内部调用）。
-func (a *Auth) SetPath(p string) { a.Path = p }
-
-// ReplaceFrom updates credentials without replacing the pointer used by active requests.
-func (a *Auth) ReplaceFrom(other *Auth) {
-	if a == other {
-		return
-	}
-	other.mu.Lock()
-	defer other.mu.Unlock()
+func (a *Auth) SetPath(p string) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.CloudDragonTok, a.AccessKeyID, a.SecretAccessKey = other.CloudDragonTok, other.AccessKeyID, other.SecretAccessKey
-	a.Expiration, a.RefreshToken, a.CodeVerifier = other.Expiration, other.RefreshToken, other.CodeVerifier
-	a.UpdatedAt, a.ClientID = other.UpdatedAt, other.ClientID
-	a.DPoPPrivateKey = other.DPoPPrivateKey
+	a.path = p
+	a.mu.Unlock()
 }
 
-// LoadDir 加载 auths 目录下全部 codearts-*.json。
+// LoadDir 加载 auths 目录下全部 codearts-*.json，跳过损坏或缺少 token 的文件并记录日志。
 func LoadDir(dir string) ([]*Auth, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -258,16 +266,19 @@ func LoadDir(dir string) ([]*Auth, error) {
 		p := filepath.Join(dir, e.Name())
 		raw, err := os.ReadFile(p)
 		if err != nil {
-			return nil, err
+			log.Printf("[auth] read %s failed: %v", e.Name(), err)
+			continue
 		}
 		var a Auth
 		if err := json.Unmarshal(raw, &a); err != nil {
-			return nil, fmt.Errorf("parse %s: %w", e.Name(), err)
-		}
-		if a.CloudDragonTok == "" {
+			log.Printf("[auth] parse %s failed: %v", e.Name(), err)
 			continue
 		}
-		a.Path = p
+		if a.CloudDragonTok == "" {
+			log.Printf("[auth] skip %s: empty cloud_dragon_token", e.Name())
+			continue
+		}
+		a.SetPath(p)
 		out = append(out, &a)
 	}
 	return out, nil
@@ -278,8 +289,12 @@ func SaveNew(dir string, a *Auth) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	a.Path = filepath.Join(dir, a.FileName())
-	return a.Save()
+	target := filepath.Join(dir, a.FileName())
+	a.mu.Lock()
+	a.path = target
+	err := saveLocked(target, a)
+	a.mu.Unlock()
+	return err
 }
 
 func saveLocked(path string, v any) error {
@@ -295,4 +310,19 @@ func saveLocked(path string, v any) error {
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+// ReplaceFrom updates credentials without replacing the pointer used by active requests.
+func (a *Auth) ReplaceFrom(other *Auth) {
+	if a == other {
+		return
+	}
+	other.mu.Lock()
+	defer other.mu.Unlock()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.CloudDragonTok, a.AccessKeyID, a.SecretAccessKey = other.CloudDragonTok, other.AccessKeyID, other.SecretAccessKey
+	a.Expiration, a.RefreshToken, a.CodeVerifier = other.Expiration, other.RefreshToken, other.CodeVerifier
+	a.UpdatedAt, a.ClientID = other.UpdatedAt, other.ClientID
+	a.DPoPPrivateKey = other.DPoPPrivateKey
 }

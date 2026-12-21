@@ -117,7 +117,7 @@ func TestAcquireLockWaitContextCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	start := time.Now()
-	if p.AcquireLockWaitContext(ctx, "u-lock", 5*time.Second) {
+	if p.AcquireLockWaitCtx(ctx, "u-lock", 5*time.Second) {
 		t.Fatal("acquired despite full slot")
 	}
 	if time.Since(start) > time.Second {

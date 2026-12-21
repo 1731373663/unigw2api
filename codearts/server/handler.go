@@ -11,14 +11,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"unigw2api/codearts/auth"
 	"unigw2api/codearts/pool"
@@ -49,6 +53,9 @@ type Config struct {
 	LoginConfig upstream.LoginConfig
 	// OAuthCallbackHost 可选：覆盖授权链接回调 host（如 https://oneapi.example.com/codearts）。
 	OAuthCallbackHost string
+	// HistoryFile 调用历史 JSONL 路径；HistoryLimit 内存保留条数。
+	HistoryFile  string
+	HistoryLimit int
 }
 
 var dynamicModelsCache struct {
@@ -77,9 +84,11 @@ var staticModels = []staticModel{
 	{ID: "GLM-5.2", ContextWindow: 202752},
 	{ID: "glm-5.2-sft-harmony", ContextWindow: 131072},
 	{ID: "Qwen3-VL-235B", ContextWindow: 131072},
-	// 限时福利（需领取；领取后实测可用，聊天自动带 maas_type: benefit）
-	{ID: "deepseek-v4-flash-0731", ContextWindow: 1048576, Benefit: true},
-	{ID: "deepseek-v4-pro-0813", ContextWindow: 1048576, Benefit: true},
+	// 限时福利（需领取；领取后实测可用，聊天自动带 maas_type: benefit）。
+	//
+	// deepseek-v4-flash-0731 / deepseek-v4-pro-0813 已从列表移除（2026-12-01）：
+	// 4 个账号逐个实测全部 TM.000010051「您当前无权调用该模型」，福利网关也
+	// 不再提供，留着只会让客户端以为可用、调一次错一次。真要回归，加回来即可。
 	{ID: "glm-5.3-flash", ContextWindow: 1048576, Benefit: true},
 }
 
@@ -90,6 +99,9 @@ const (
 
 const maxBodyBytes = 8 << 20
 
+// streamFailureMessage 是写入调用历史/JSONL 的稳定错误摘要；上游原文只进服务端日志。
+const streamFailureMessage = "upstream stream failed"
+
 // Handler 主路由。
 type Handler struct {
 	cfg   Config
@@ -99,20 +111,16 @@ type Handler struct {
 	convMu sync.Mutex
 	chats  map[string]string // account → 最近 chat_id
 	// 黏性路由：conversation_id → account_name（多轮续接锁定同一账号，减少上游并发会话占用）。
-	convAcct map[string]string
+	convAcct    map[string]string
+	convUpdated map[string]time.Time
+	convDirty   bool
+	convTimer   *time.Timer
+	convSaveMu  sync.Mutex
 
-	loginMu sync.Mutex
-	logins  map[string]*pendingLogin
-}
+	catalogFlightMu sync.Mutex
+	catalogInFlight map[string]chan struct{}
 
-// pendingLogin WebUI 登录中间状态。
-type pendingLogin struct {
-	TicketID string
-	Secret   string
-	Verifier string
-	Port     int
-	Done     bool
-	Err      string
+	hist *History // 调用历史（模型/首字/命中率/扣减积分）
 }
 
 // NewHandler 构建 handler。
@@ -151,8 +159,11 @@ func NewHandler(cfg Config) *Handler {
 	}
 	h := &Handler{
 		cfg: cfg, mux: http.NewServeMux(), oauth: newOAuthStore(),
-		chats: map[string]string{}, logins: map[string]*pendingLogin{},
-		convAcct: map[string]string{},
+		chats:           map[string]string{},
+		convAcct:        map[string]string{},
+		convUpdated:     map[string]time.Time{},
+		catalogInFlight: map[string]chan struct{}{},
+		hist:            NewHistory(cfg.HistoryFile, cfg.HistoryLimit),
 	}
 	h.loadChats()
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
@@ -162,10 +173,13 @@ func NewHandler(cfg Config) *Handler {
 	// WorkBuddy 风格控制台（页面不鉴权，API 走 Bearer）
 	h.mux.HandleFunc("GET /{$}", h.servePanel)
 	h.mux.HandleFunc("GET /admin", h.servePanel)
+	h.mux.HandleFunc("GET /admin/", h.servePanel)
 	h.mux.HandleFunc("GET /panel", h.servePanel)
 	h.mux.HandleFunc("GET /panel/", h.servePanel)
 	h.mux.HandleFunc("GET /admin/api/overview", h.withAuth(h.adminOverview))
+	h.mux.HandleFunc("GET /admin/api/history", h.withAuth(h.adminHistory))
 	h.mux.HandleFunc("POST /admin/api/credits", h.withAuth(h.adminCredits))
+	h.mux.HandleFunc("GET /admin/api/credits/balance", h.withAuth(h.adminCreditBalances))
 	h.mux.HandleFunc("POST /admin/api/checkin", h.withAuth(h.adminCheckin))
 	h.mux.HandleFunc("POST /admin/api/keepalive", h.withAuth(h.adminKeepalive))
 	h.mux.HandleFunc("POST /admin/api/reload", h.withAuth(h.adminReload))
@@ -226,20 +240,19 @@ func (h *Handler) ServeUnifiedModels(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": out})
 }
 
-func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	h.mux.ServeHTTP(w, r)
-}
-
 func (h *Handler) Readiness() (total, healthy int, servable bool) {
 	total, healthy, _, _, _ = h.cfg.Pool.Stats()
 	servable = h.cfg.Pool.ServableNow()
 	return
 }
 
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.mux.ServeHTTP(w, r)
+}
+
 func (h *Handler) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		apiKey := h.cfg.APIKey
-		if apiKey != "" {
+		if h.cfg.APIKey != "" {
 			authz := r.Header.Get("Authorization")
 			const prefix = "Bearer "
 			if len(authz) < len(prefix) || !strings.EqualFold(authz[:len(prefix)], prefix) {
@@ -247,7 +260,7 @@ func (h *Handler) withAuth(next http.HandlerFunc) http.HandlerFunc {
 				return
 			}
 			key := authz[len(prefix):]
-			if subtle.ConstantTimeCompare([]byte(key), []byte(apiKey)) != 1 {
+			if subtle.ConstantTimeCompare([]byte(key), []byte(h.cfg.APIKey)) != 1 {
 				writeOpenAIError(w, http.StatusUnauthorized, "invalid_api_key", "missing or invalid API key")
 				return
 			}
@@ -273,38 +286,40 @@ func (h *Handler) oauthCallback(w http.ResponseWriter, r *http.Request) {
 	log.Printf("oauth callback hit: has_code=%t has_secret=%t has_redirect=%t", code != "", secret != "", redirect != "")
 	// portal 第一次回调：带 secret + redirect，要求 307 跳转（登录页链路的一部分）。
 	if secret != "" && redirect != "" {
-		// 未鉴权的 /oauth/callback 不能拿任意 redirect 直接 307（开放重定向），
-		// 也不能只凭一个已知 ticket_id 就改写 pending login 的 secret。
-		// 校验：https + host 等于 LoginConfig.PortalHost 的 host + ticket_id 属于
-		// 当前活跃的登录会话（与 adminOAuthImportCallback 的 portal 校验同口径）。
-		u, uerr := url.Parse(redirect)
-		portal, perr := url.Parse(h.cfg.LoginConfig.PortalHost)
-		valid := uerr == nil && u != nil && u.Scheme == "https" && u.User == nil &&
-			perr == nil && portal != nil && portal.Host != "" && strings.EqualFold(u.Host, portal.Host)
-		var tid string
-		if valid {
-			tid = u.Query().Get("ticket_id")
-			valid = tid != "" && h.oauth.getByTicket(tid) != nil
+		u, err := url.Parse(redirect)
+		portalRaw := h.cfg.LoginConfig.PortalHost
+		if portalRaw == "" {
+			portalRaw = upstream.PortalHost
 		}
-		if !valid {
-			log.Printf("oauth callback: rejected non-portal redirect")
+		portal, portalErr := url.Parse(portalRaw)
+		if err != nil || portalErr != nil || u.Scheme != "https" || u.User != nil || !strings.EqualFold(u.Host, portal.Host) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
 			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte("<h3>登录回调参数不合法</h3>"))
+			_, _ = w.Write([]byte("<h3>登录失败：非法的重定向地址</h3>"))
 			return
 		}
 		// 用 redirect 里的 ticket_id 定位 pending login，并把华为云下发的 secret 换进去
 		// （ticket 轮询必须用 portal 的 secret，而不是本地生成的）。
-		h.oauth.enableTicketFallbackByTicket(tid, secret)
-		h.loginMu.Lock()
-		if p, ok := h.logins[tid]; ok {
-			p.Secret = secret
+		// 未鉴权的 /oauth/callback 不能只凭一个已知 ticket_id 就改写 secret：
+		// ticket_id 必须属于当前活跃的登录会话。
+		tid := u.Query().Get("ticket_id")
+		if tid == "" || h.oauth.getByTicket(tid) == nil {
+			log.Printf("oauth callback: rejected unknown ticket")
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte("<h3>登录回调参数不合法</h3>"))
+			return
+		}
+		if h.oauth.enableTicketFallbackByTicket(tid, secret) {
 			log.Printf("oauth callback: updated secret for ticket=%s", shortID(tid))
 		}
-		h.loginMu.Unlock()
 		http.Redirect(w, r, redirect, http.StatusTemporaryRedirect)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
 	if code == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte("<h3>登录失败：缺少 code</h3><p>请回到 WebUI 重新发起登录。</p>"))
@@ -340,12 +355,12 @@ func (h *Handler) oauthCallback(w http.ResponseWriter, r *http.Request) {
 				"并确保从生成到完成授权期间服务没有重启。</p>"
 		}
 		w.WriteHeader(http.StatusBadGateway)
-		_, _ = w.Write([]byte("<h3>换取凭证失败：" + lastErr.Error() + "</h3>" + hint))
+		_, _ = w.Write([]byte("<h3>换取凭证失败：" + html.EscapeString(lastErr.Error()) + "</h3>" + hint))
 		return
 	}
 	if err := h.saveLoginResult(tok, sess.Verifier, sess.DPoPPrivateKey); err != nil {
 		w.WriteHeader(http.StatusBadGateway)
-		_, _ = w.Write([]byte("<h3>保存账号失败：" + err.Error() + "</h3>"))
+		_, _ = w.Write([]byte("<h3>保存账号失败：" + html.EscapeString(err.Error()) + "</h3>"))
 		return
 	}
 	h.oauth.complete(sess.ID)
@@ -405,13 +420,19 @@ func (h *Handler) saveLoginResult(tok *upstream.TokenResponse, codeVerifier stri
 	if a.UserID == "" || !safeAccountID.MatchString(a.UserID) {
 		return fmt.Errorf("login identity unavailable: empty or invalid user_id %q", a.UserID)
 	}
+	tok.UserID = a.UserID
+	tok.UserName = a.UserName
+	if a.DomainID != "" {
+		tok.DomainID = a.DomainID
+	}
 	if err := auth.SaveNew(h.cfg.AuthDir, a); err != nil {
 		return err
 	}
-	if p := h.cfg.Pool.AddAccount(a); p != nil && p.Auth != nil {
+	if p := h.cfg.Pool.AddAccount(a); p != nil && p.AuthSnapshot() != nil {
 		// 刚登录的账号先不探测：用户很可能马上就要用，探测占用的上游会话
 		// 槽位释放很慢，会把第一个真实请求挤到排队。
 		noteTraffic(a.UserID)
+		invalidateDynamicModelsCache()
 		log.Printf("webui login success user_id=%s name=%s", a.UserID, a.UserName)
 	} else {
 		log.Printf("webui login saved user_id=%s name=%s (pool add failed)", a.UserID, a.UserName)
@@ -528,21 +549,32 @@ func (h *Handler) probeUnknownAsync() {
 // modelKnownUnusable 报告该模型是否在**所有**健康账号上都被判定为不可用。
 // 只要有一个账号没结论或可用，就返回 false（列表保留该模型）。
 func (h *Handler) modelKnownUnusable(model string) bool {
+	unusable, _ := h.modelKnownUnusableReason(model)
+	return unusable
+}
+
+func (h *Handler) modelKnownUnusableReason(model string) (bool, string) {
 	anyKnown, allUnusable := false, true
+	var firstReason string
 	for _, acct := range h.cfg.Pool.Accounts() {
 		if acct == nil || !h.cfg.Pool.Healthy(acct.Name) {
 			continue
 		}
-		st, _ := modelAvailability(acct.UID, model)
+		st, reason := modelAvailability(acct.UID, model)
 		if st == availUnknown {
-			return false // 还没结论，别急着下架
+			return false, "" // 还没结论，别急着下架
 		}
 		anyKnown = true
 		if st != availUnusable {
 			allUnusable = false
+		} else if firstReason == "" && reason != "" {
+			firstReason = reason
 		}
 	}
-	return anyKnown && allUnusable
+	if anyKnown && allUnusable {
+		return true, firstReason
+	}
+	return false, ""
 }
 
 // modelEntries 把账号模型目录 + 静态兜底包装成 OpenAI /v1/models 条目。
@@ -592,6 +624,51 @@ func modelEntries(infos []upstream.ModelInfo) []map[string]any {
 	return out
 }
 
+func invalidateDynamicModelsCache() {
+	dynamicModelsCache.Lock()
+	dynamicModelsCache.ids = nil
+	dynamicModelsCache.fetched = time.Time{}
+	dynamicModelsCache.lastFail = time.Time{}
+	dynamicModelsCache.Unlock()
+}
+
+func (h *Handler) fetchAccountCatalogOnce(acct *pool.Account) ([]upstream.ModelInfo, error) {
+	if acct == nil {
+		return nil, errors.New("nil account")
+	}
+	authz := acct.AuthSnapshot()
+	if authz == nil {
+		return nil, errors.New("missing auth")
+	}
+	uid := acct.UID
+	if !upstream.AccountCatalogStale(uid) {
+		if infos, ok := upstream.AccountModels(uid); ok {
+			return infos, nil
+		}
+	}
+	h.catalogFlightMu.Lock()
+	ch, inFlight := h.catalogInFlight[uid]
+	if !inFlight {
+		ch = make(chan struct{})
+		h.catalogInFlight[uid] = ch
+	}
+	h.catalogFlightMu.Unlock()
+	if inFlight {
+		<-ch
+		if infos, ok := upstream.AccountModels(uid); ok {
+			return infos, nil
+		}
+		return nil, fmt.Errorf("concurrent catalog discovery failed for %s", uid)
+	}
+	defer func() {
+		h.catalogFlightMu.Lock()
+		delete(h.catalogInFlight, uid)
+		h.catalogFlightMu.Unlock()
+		close(ch)
+	}()
+	return h.cfg.Upstream.FetchModels(authz)
+}
+
 // fetchDynamicModels 刷新各账号模型目录并返回合并后的展示列表，缓存 1h。
 //
 // 目录按账号存放（限时福利按账号授予，账号之间不能互相污染），因此这里逐个健康
@@ -611,8 +688,9 @@ func (h *Handler) fetchDynamicModels() []upstream.ModelInfo {
 	dynamicModelsCache.RUnlock()
 
 	var sets [][]upstream.ModelInfo
+	attempted := 0
 	for _, acct := range h.cfg.Pool.Accounts() {
-		if acct.Auth == nil || !h.cfg.Pool.Healthy(acct.Name) {
+		if acct == nil || acct.AuthSnapshot() == nil || !h.cfg.Pool.Healthy(acct.Name) {
 			continue
 		}
 		if !upstream.AccountCatalogStale(acct.UID) {
@@ -621,7 +699,8 @@ func (h *Handler) fetchDynamicModels() []upstream.ModelInfo {
 				continue
 			}
 		}
-		infos, err := h.cfg.Upstream.FetchModels(acct.Auth) // 成功即写入该账号目录
+		attempted++
+		infos, err := h.fetchAccountCatalogOnce(acct) // 成功即写入该账号目录
 		if err != nil {
 			log.Printf("model discovery failed for account %s: %v", acct.Name, err)
 			continue
@@ -634,9 +713,11 @@ func (h *Handler) fetchDynamicModels() []upstream.ModelInfo {
 	}
 	infos := upstream.MergeModels(sets...)
 	if len(infos) == 0 {
-		dynamicModelsCache.Lock()
-		dynamicModelsCache.lastFail = time.Now()
-		dynamicModelsCache.Unlock()
+		if attempted > 0 {
+			dynamicModelsCache.Lock()
+			dynamicModelsCache.lastFail = time.Now()
+			dynamicModelsCache.Unlock()
+		}
 		return nil
 	}
 	dynamicModelsCache.Lock()
@@ -647,61 +728,72 @@ func (h *Handler) fetchDynamicModels() []upstream.ModelInfo {
 	return infos
 }
 
-// pickAccount 挑一个「目录里登记了这个模型」的健康账号，没有则退回普通轮转。
-//
-// 混合账号池里各账号的套餐不同：/v1/models 展示的是并集，若把请求先发给目录里
-// 没有该模型的账号，上游会按「未注册模型」报 400，既浪费一次轮转（MaxRotate 只有
-// 3 次，池子超过 3 个账号时可能永远轮不到有能力的那台），又会给健康账号记错误、
-// 累计到阈值就冷却 10 分钟。所以按能力优先挑号。
+// pickAccount 挑一个「目录里登记了这个模型」的健康账号（按利用率均衡），没有则先补齐目录或退回兼容账号轮转。
 func (h *Handler) pickAccount(tried map[string]bool, model string) *pool.Account {
 	want := strings.ToLower(upstream.CanonicalModel(model))
 	if acct := h.pickByCatalog(tried, want); acct != nil {
 		return acct
 	}
-	// 目录里没人登记这个模型。两种可能：① 谁都没有；② 目录还没发现
-	// （客户端只调 /v1/chat/completions、从没调过 /v1/models 就属于这种）。
-	// 直接退回轮转的话，混合池里没有该模型的账号会先吃一次 400，白耗 MaxRotate
-	// （默认 3 次，账号多于 3 个时可能永远轮不到有能力的那台），还会给健康账号
-	// 记错误、到阈值冷却 10 分钟。所以先补齐缺失的目录再挑一次。
 	h.discoverMissingCatalogs(tried)
 	if acct := h.pickByCatalog(tried, want); acct != nil {
 		return acct
 	}
-	return h.cfg.Pool.PickExcluding(tried)
+	if acct := h.cfg.Pool.PickWhere(tried, func(a *pool.Account) bool {
+		return h.accountCanServeModel(a, model)
+	}); acct != nil {
+		return acct
+	}
+	return h.cfg.Pool.PickWhere(tried, func(a *pool.Account) bool {
+		st, _ := modelAvailability(a.UID, model)
+		return st != availUnusable
+	})
 }
 
-// pickByCatalog 在已发现目录的健康账号里挑第一个能服务该模型的。
+// pickByCatalog 在已发现目录的健康账号里均衡挑选能服务该模型的。
 func (h *Handler) pickByCatalog(tried map[string]bool, wantLower string) *pool.Account {
+	return h.cfg.Pool.PickWhere(tried, func(acct *pool.Account) bool {
+		if acct == nil {
+			return false
+		}
+		models, known := upstream.AccountModels(acct.UID)
+		if !known || !catalogHas(models, wantLower) {
+			return false
+		}
+		st, _ := modelAvailability(acct.UID, wantLower)
+		return st != availUnusable
+	})
+}
+
+// discoverMissingCatalogs 为「目录未知或已过期」的健康账号补一次模型发现（每次最多 1 个，避免冷路径串口卡顿）。
+func (h *Handler) discoverMissingCatalogs(tried map[string]bool) {
 	for _, acct := range h.cfg.Pool.Accounts() {
 		if acct == nil || tried[acct.Name] || !h.cfg.Pool.Healthy(acct.Name) {
 			continue
 		}
-		if models, known := upstream.AccountModels(acct.UID); known && catalogHas(models, wantLower) {
-			if st, _ := modelAvailability(acct.UID, wantLower); st == availUnusable {
-				continue // 该账号实测调不通这个模型，别选它
-			}
-			return acct
-		}
-	}
-	return nil
-}
-
-// discoverMissingCatalogs 为「目录未知或已过期」的健康账号补一次模型发现。
-//
-// 只在聊天挑号失败时调用（不是热路径），且有 CatalogTTL 与失败退避兜底：
-// 刚发现过的账号不会被重复打，上游某一路挂了也不会每次请求都空等超时。
-func (h *Handler) discoverMissingCatalogs(tried map[string]bool) {
-	for _, acct := range h.cfg.Pool.Accounts() {
-		if acct == nil || acct.Auth == nil || tried[acct.Name] || !h.cfg.Pool.Healthy(acct.Name) {
+		authz := acct.AuthSnapshot()
+		if authz == nil || (acct.Client != nil && acct.Client.IsCustomChatEndpoint()) {
 			continue
 		}
-		if !upstream.AccountCatalogStale(acct.UID) {
+		tok, _, _ := authz.Credentials()
+		if tok == "" || !upstream.AccountCatalogStale(acct.UID) {
 			continue
 		}
-		if _, err := h.cfg.Upstream.FetchModels(acct.Auth); err != nil {
+		if _, err := h.fetchAccountCatalogOnce(acct); err != nil {
 			log.Printf("lazy model discovery failed for account %s: %v", acct.Name, err)
 		}
+		break
 	}
+}
+
+// accountCanServeModel 在不回调 Pool 锁的前提下校验账号是否可服务该模型。
+func (h *Handler) accountCanServeModel(acct *pool.Account, model string) bool {
+	if acct == nil {
+		return false
+	}
+	if st, _ := modelAvailability(acct.UID, model); st == availUnusable {
+		return false
+	}
+	return h.accountCanServe(acct, model)
 }
 
 // accountCanServe 报告账号目录里是否登记了该模型；账号不存在或目录未知时乐观放行
@@ -732,6 +824,27 @@ func catalogHas(models []upstream.ModelInfo, wantLower string) bool {
 // ---------------------------------------------------------------------------
 
 func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+	callStart := time.Now()
+	tw := &telemetryWriter{ResponseWriter: w}
+	w = tw
+	var (
+		callModel  string
+		callAcct   string
+		callUsage  map[string]any
+		callStream bool
+		callOK     bool
+		callErr    string
+	)
+	defer func() {
+		if callModel == "" {
+			return
+		}
+		if !callOK && callErr == "" && tw.Status() >= 400 {
+			callErr = http.StatusText(tw.Status())
+		}
+		h.recordCall(callModel, callAcct, callStream, tw, callStart, callUsage, callOK, callErr)
+	}()
+
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "read body: "+err.Error())
@@ -758,6 +871,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if affinity == "" {
 		affinity = r.Header.Get("X-Session-Id")
 	}
+	if affinity == "" {
+		affinity = r.Header.Get("Session-Id")
+	}
 	req.ConversationID = conversationIDFor(req, affinity)
 
 	toolsOn := toolsActive(req)
@@ -773,6 +889,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// OpenAI 线格式本身不携带会话 ID；conversationIDFor 用首条 user 消息
 	// 为整条 Agent 工具链固定 CodeArts 内置 chat_id 与账号亲和。V2 接口
 	// 不保留语义上下文，所以每轮仍重放完整 OpenAI 历史。
+	callModel, callStream = model, req.Stream
 	explicitChat := validChatID(req.ConversationID)
 	stickyAcct := ""
 	if explicitChat {
@@ -782,11 +899,26 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	msgs := buildUpstreamMessages(req, toolsOn)
 
+	// max_tokens 超过模型目录声明的输出上限时，上游以 InferHub.001001005
+	// 「request param is invalid」拒绝（issue #9：>64K 必现）。在选号前按目录
+	// 快速失败并给出可读错误：不打上游，也不让参数错误连累账号健康。
+	if req.MaxTokens != nil {
+		if limit, ok := upstream.MaxOutputTokens(model); ok && int64(*req.MaxTokens) > limit {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_request",
+				fmt.Sprintf("max_tokens %d exceeds model %s max_output_tokens %d",
+					*req.MaxTokens, upstream.CanonicalModel(model), limit))
+			return
+		}
+	}
+
 	// 已经确认「所有健康账号都用不了这个模型」时直接快速失败：不必再打上游、
 	// 也不必把账号轮转一遍（轮转只会拿到同样的 not registered / benefit not found）。
-	if h.modelKnownUnusable(model) {
-		writeOpenAIError(w, http.StatusNotFound, "model_not_available",
-			"model "+model+" is not available on any configured account")
+	if unusable, reason := h.modelKnownUnusableReason(model); unusable {
+		msg := "model " + model + " is not available on any configured account"
+		if reason != "" {
+			msg += ": " + reason
+		}
+		writeOpenAIError(w, http.StatusNotFound, "model_not_available", msg)
 		return
 	}
 
@@ -801,53 +933,79 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	var lastErr error
 	var modelAccessErr error
+	// pending 是已经通过 queue 换号原子预占并发槽位的账号：下一轮直接复用它，
+	// 不再调用 AcquireLockWait 二次占槽。
+	var pending *pool.Account
 	for i := 0; i < h.cfg.MaxRotate; i++ {
 		var acct *pool.Account
-		if stickyAcct != "" {
-			// 续接会话：锁定原账号（若仍健康）。
+		reserved := false
+		if pending != nil {
+			// 换号预占后到真正发起请求之间可能已被客户端取消；必须归还槽位再退出。
+			if r.Context().Err() != nil {
+				h.cfg.Pool.ReleaseLock(pending.Name)
+				pending = nil
+				writeOpenAIError(w, http.StatusServiceUnavailable, "client_cancelled", "client disconnected")
+				return
+			}
+			acct = pending
+			pending = nil
+			reserved = true
+		}
+		if acct == nil && stickyAcct != "" {
+			// 续接会话：锁定原账号（若仍健康且有资格服务当前模型）。
 			acct = h.cfg.Pool.Get(stickyAcct)
-			if acct == nil || !h.cfg.Pool.Healthy(stickyAcct) {
+			if acct == nil || !h.cfg.Pool.Healthy(stickyAcct) || !h.accountCanServeModel(acct, model) {
 				stickyAcct = ""
-				acct = h.cfg.Pool.PickExcluding(tried)
+				acct = h.pickAccount(tried, model)
 			} else {
 				tried[acct.Name] = true
 			}
 		}
 		if acct == nil {
-			acct = h.cfg.Pool.PickExcluding(tried)
+			acct = h.pickAccount(tried, model)
 		}
 		if acct == nil {
 			break
 		}
 		tried[acct.Name] = true
 
-		// 阻塞等待并发槽位（上游单账号并发会话释放慢，串行最稳）。
-		// 超时 180s 排队（5 个请求 × ~30s 上限），避免高并发立即失败跳号。
-		// 用 Context 版本：客户端断连立即返回，不再空等满 180s。
-		if !h.cfg.Pool.AcquireLockWaitContext(r.Context(), acct.Name, 180*time.Second) {
-			log.Printf("account %s concurrent limit reached after wait, trying next", acct.Name)
-			continue
-		}
-		// lockHeld 记录「当前是否真的持有该账号的并发槽位」：确保任何退出路径
-		// 只 ReleaseLock 一次。原实现在队列限流重试里先 ReleaseLock，若
-		// AcquireLockWait 失败后 break 落到 serr != nil 分支会再 ReleaseLock →
-		// 二次释放把同账号其他在途请求的 activeConcurrent 也扣掉，突破 maxConcurrent。
-		lockHeld := true
-		releaseLock := func() {
-			if lockHeld {
+		// 每轮最多持有一个槽位；所有释放路径都走这个闭包，避免排队重试、
+		// 取消或重占失败时重复 Release 把别的请求的槽位减掉。
+		slotHeld := reserved
+		releaseSlot := func() {
+			if slotHeld {
 				h.cfg.Pool.ReleaseLock(acct.Name)
-				lockHeld = false
+				slotHeld = false
 			}
 		}
 
-		ok, verr := h.cfg.Pool.Validate(acct)
+		// 阻塞等待并发槽位（上游单账号并发会话释放慢，串行最稳），支持客户端断连即刻退出。
+		if !reserved {
+			if !h.cfg.Pool.AcquireLockWaitCtx(r.Context(), acct.Name, 180*time.Second) {
+				if r.Context().Err() != nil {
+					callErr = "client disconnected"
+					writeOpenAIError(w, http.StatusServiceUnavailable, "client_cancelled", "client disconnected")
+					return
+				}
+				log.Printf("account %s concurrent limit reached after wait, trying next", acct.Name)
+				continue
+			}
+			slotHeld = true
+		}
+
+		ok, verr := h.cfg.Pool.ValidateContext(r.Context(), acct)
 		if verr == nil && !ok {
-			releaseLock()
+			releaseSlot()
 			lastErr = errors.New("token invalid")
 			continue
 		}
 		if verr != nil {
-			releaseLock()
+			releaseSlot()
+			if isClientDisconnect(r.Context(), verr) {
+				callErr = "client disconnected"
+				writeOpenAIError(w, http.StatusServiceUnavailable, "client_cancelled", "client disconnected")
+				return
+			}
 			lastErr = verr
 			continue
 		}
@@ -863,7 +1021,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			chatID = randHex(32)
 		}
 
-		token, accessKeyID, secretAccessKey := acct.Auth.Credentials()
+		authz := acct.AuthSnapshot()
+		if authz == nil {
+			releaseSlot()
+			lastErr = errors.New("missing auth credentials")
+			continue
+		}
+		token, accessKeyID, secretAccessKey := authz.Credentials()
+		userName := acct.UserNameSnapshot()
 		cred := upstream.SignCredential{
 			AccessKeyID:     accessKeyID,
 			SecretAccessKey: secretAccessKey,
@@ -883,18 +1048,25 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		var rc io.ReadCloser
 		var serr error
 		authRetried := false
+		queueRotated := false
 		// 限时福利路由按「本次实际使用的账号」判定：账号池里套餐可能不同。
+		callAcct = acct.Name
 		benefit := upstream.IsBenefitModel(acct.UID, model)
 		noteTraffic(acct.UID) // 有真实流量：本轮探测整体避让
 		for retry := 0; retry < h.cfg.QueueMaxAttempts; retry++ {
-			rc, serr = acct.Client.ChatStreamWithOptions(r.Context(), chatID, msgs, "", cred, acct.UserName, model, chatOpts, benefit)
+			rc, serr = acct.Client.ChatStreamWithOptions(r.Context(), chatID, msgs, "", cred, userName, model, chatOpts, benefit)
 			if serr == nil {
 				break
 			}
+			if isClientDisconnect(r.Context(), serr) {
+				break
+			}
 			var ae *upstream.ApiError
-			if errors.As(serr, &ae) && (ae.Status == 401 || ae.Code == 401) && !authRetried && acct.Auth.Refresh() != "" {
-				if rerr := h.cfg.Pool.RefreshToken(acct.Name); rerr == nil {
-					token, accessKeyID, secretAccessKey = acct.Auth.Credentials()
+			if errors.As(serr, &ae) && (ae.Status == 401 || ae.Code == 401) && !authRetried && authz.Refresh() != "" {
+				if rerr := h.cfg.Pool.RefreshTokenContext(r.Context(), acct.Name); rerr == nil {
+					if curAuth := acct.AuthSnapshot(); curAuth != nil {
+						token, accessKeyID, secretAccessKey = curAuth.Credentials()
+					}
 					cred = upstream.SignCredential{
 						AccessKeyID:     accessKeyID,
 						SecretAccessKey: secretAccessKey,
@@ -908,24 +1080,52 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if errors.As(serr, &ae) && isQueueLimitError(ae) {
+				// 上游该账号排队已满（TPM/并发会话）：池里还有未试过、有模型资格、健康且本地
+				// 并发槽位空闲的账号就立刻换号；换不了才回到同账号等待重试。
+				// 换号仍受 MaxRotate 总次数约束，避免最后一轮预占的槽位无人消费。
+				if i+1 < h.cfg.MaxRotate {
+					if alt := h.cfg.Pool.AcquireAlternateLock(tried, func(a *pool.Account) bool {
+						return h.accountCanServeModel(a, model)
+					}); alt != nil {
+						log.Printf("upstream queue limit account=%s, rotating to account=%s", acct.Name, alt.Name)
+						tried[alt.Name] = true
+						releaseSlot()   // 旧槽位只在这里释放一次
+						stickyAcct = "" // 真正换号后才放弃显式会话亲和
+						pending = alt
+						queueRotated = true
+						break
+					}
+				}
 				log.Printf("upstream queue limit retry=%d/%d account=%s, waiting %s", retry+1, h.cfg.QueueMaxAttempts, acct.Name, h.cfg.QueueRetryDelay)
-				// 释放锁让其他请求有机会，等待后重新获取（用 releaseLock 记录持有状态：
-				// 之后若重新获取失败 break，serr != nil 分支不得再 ReleaseLock 一次）。
-				releaseLock()
+				// 没有立刻可用的换号目标：释放锁让其他请求有机会，等待后重新获取。
+				releaseSlot()
+				timer := time.NewTimer(h.cfg.QueueRetryDelay)
 				select {
-				case <-time.After(h.cfg.QueueRetryDelay):
+				case <-timer.C:
 				case <-r.Context().Done():
+					timer.Stop()
+					callErr = "client disconnected"
 					writeOpenAIError(w, http.StatusServiceUnavailable, "client_cancelled", "client disconnected")
 					return
 				}
-				if !h.cfg.Pool.AcquireLockWaitContext(r.Context(), acct.Name, 30*time.Second) {
+				if !h.cfg.Pool.AcquireLockWaitCtx(r.Context(), acct.Name, 30*time.Second) {
+					if r.Context().Err() != nil {
+						callErr = "client disconnected"
+						writeOpenAIError(w, http.StatusServiceUnavailable, "client_cancelled", "client disconnected")
+						return
+					}
 					lastErr = errors.New("concurrent limit: could not reacquire lock after wait")
 					break
 				}
-				lockHeld = true
+				slotHeld = true
 				continue
 			}
 			break // 非并发错误，跳出重试
+		}
+		if queueRotated {
+			// 排队已满导致的换号：不要冷却账号，直接换下一个。
+			lastErr = serr
+			continue
 		}
 		var comp *upstream.RawCompletion
 		readCompletion := serr == nil && !req.Stream
@@ -934,12 +1134,26 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			rc.Close()
 		}
 		if serr != nil {
+			if isClientDisconnect(r.Context(), serr) {
+				releaseSlot()
+				callErr = "client disconnected"
+				writeOpenAIError(w, http.StatusServiceUnavailable, "client_cancelled", "client disconnected")
+				return
+			}
+			// 显式 WAF 拦截是本次请求的终点：上游已经明确拒绝，换账号只会再被
+			// 拦一次，因此直接返回上游失败，不轮转、不处罚账号或模型。
+			if isExplicitWAFBlockError(serr) {
+				releaseSlot()
+				log.Printf("upstream WAF block account=%s: %s", acct.Name, truncateMsg(serr.Error(), 160))
+				writeUpstreamFailure(w, serr)
+				return
+			}
 			modelDenied := upstreamUnavailableReason(serr) == modelAccessDeniedReason
 			if modelDenied {
 				markUnusable(acct.UID, model, modelAccessDeniedReason)
 			}
-			releaseLock() // 释放槽位再换号（若重试期间已释放则不再重复减）
-			if isParamInvalidError(serr) {
+			releaseSlot() // 释放槽位再换号
+			if upstream.IsRequestParamError(serr) {
 				// Client request-param problem: rotating accounts yields the same 400,
 				// and cooling accounts takes down the whole pool for minutes.
 				writeOpenAIError(w, http.StatusBadRequest, "invalid_request",
@@ -953,7 +1167,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			lastErr = serr
 			if readCompletion {
-				h.cfg.Pool.Cooldown(acct.Name, pool.CoolErr, h.cfg.ErrCooldown, serr.Error())
+				// 非流式先把 SSE 聚合完；正文之后才出现的平台级错误走
+				// UpstreamError，同样不能用普通 5xx 的账号冷却。
+				if isGatewayTransientError(serr) {
+					logGatewayTransient(acct.Name, serr)
+					stickyAcct = ""
+					continue
+				}
+				if h.handleUpstreamError(acct, model, serr) {
+					writeOpenAIError(w, http.StatusNotFound, "model_not_available",
+						"model "+model+" is not available: "+truncateMsg(serr.Error(), 200))
+					return
+				}
+				stickyAcct = ""
 				continue
 			}
 			if h.handleUpstreamError(acct, model, serr) {
@@ -962,6 +1188,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					"model "+model+" is not available: "+truncateMsg(serr.Error(), 200))
 				return
 			}
+			stickyAcct = ""
 			continue
 		}
 		noteTraffic(acct.UID)
@@ -974,17 +1201,24 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			h.convMu.Lock()
-			h.chats[acct.Name] = chatID
-			h.convAcct[req.ConversationID] = acct.Name // 黏性路由：续接锁定同账号
+			h.noteConversationLocked(acct.Name, req.ConversationID, chatID)
+			h.scheduleConvSaveLocked()
 			h.convMu.Unlock()
-			h.saveChats()
 		}
 		if req.Stream {
 			var usage func(*upstream.RawCompletion) map[string]any
 			if req.IncludeUsage {
 				usage = func(comp *upstream.RawCompletion) map[string]any { return usageEstimate(msgs, comp) }
 			}
+			tw.EnableStreamTTFT()
 			werr := upstream.StreamCaptureWithUsage(w, rc, model, func(comp *upstream.RawCompletion) {
+				if comp != nil {
+					tw.MarkFirstAt(comp.FirstTokenAt)
+				}
+				// 服务端统计只接受上游真实 usage；客户端估算只用于响应 compatibility。
+				if comp.Usage != nil {
+					callUsage = comp.Usage
+				}
 				storeChat()
 				// 流式传输中定期保活
 				h.cfg.Pool.PingKeepalive(acct.Name)
@@ -992,21 +1226,38 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			rc.Close()
 			if werr != nil {
 				log.Printf("chat stream account=%s error: %v", acct.Name, werr)
-				if upstreamUnavailableReason(werr) == modelAccessDeniedReason {
+				switch {
+				case isClientDisconnect(r.Context(), werr):
+					callErr = "client disconnected"
+				case isExplicitWAFBlockError(werr):
+					// 流已开始，状态码无法再改；把上游失败留在流内，且不处罚账号。
+					callErr = streamFailureMessage
+					log.Printf("upstream WAF block account=%s after stream start: %s", acct.Name, truncateMsg(werr.Error(), 160))
+				case isGatewayTransientError(werr):
+					// APIG/WAF 平台抖动与账号无关，换账号也是同样结果。
+					callErr = streamFailureMessage
+					logGatewayTransient(acct.Name, werr)
+				case upstreamUnavailableReason(werr) == modelAccessDeniedReason:
+					callErr = streamFailureMessage
 					markUnusable(acct.UID, model, modelAccessDeniedReason)
-				} else if !isParamInvalidError(werr) {
+				case !upstream.IsRequestParamError(werr):
+					callErr = streamFailureMessage
 					h.cfg.Pool.NoteError(acct.Name, h.cfg.ErrThreshold, h.cfg.ErrCooldown)
+				default:
+					callErr = streamFailureMessage
 				}
 			} else {
+				callOK = true
 				markUsable(acct.UID, model)
 				h.cfg.Pool.NoteSuccess(acct.Name)
 			}
-			releaseLock() // 释放锁
+			releaseSlot()
 			return
 		}
 
+		tw.MarkFirstAt(comp.FirstTokenAt)
 		markUsable(acct.UID, model)
-		releaseLock() // 释放锁
+		releaseSlot()
 
 		content, finish := comp.Content, comp.Finish
 		calls := fromUpstreamToolCalls(comp.ToolCalls)
@@ -1027,16 +1278,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		storeChat()
 		h.cfg.Pool.NoteSuccess(acct.Name)
 
+		if comp.Usage != nil {
+			callUsage = comp.Usage
+		}
+		callOK = true
 		writeJSON(w, http.StatusOK, buildCompletion(model, comp.Reasoning, content, calls, finish, chatID, usageEstimate(msgs, comp)))
+		return
+	}
+	if lastErr == nil && len(h.cfg.Pool.List()) == 0 {
+		writeOpenAIError(w, http.StatusServiceUnavailable, "codearts_no_account", "no CodeArts account configured; add one with OAuth or import codearts-*.json")
 		return
 	}
 	if lastErr == nil && modelAccessErr != nil {
 		writeOpenAIError(w, http.StatusNotFound, "model_not_available",
 			"model "+model+" is not available: "+truncateMsg(modelAccessErr.Error(), 200))
-		return
-	}
-	if lastErr == nil && len(h.cfg.Pool.List()) == 0 {
-		writeOpenAIError(w, http.StatusServiceUnavailable, "codearts_no_account", "no CodeArts account configured; add one with OAuth or import codearts-*.json")
 		return
 	}
 	msg := "all accounts unavailable (disabled/cooldown)"
@@ -1054,8 +1309,29 @@ func buildUpstreamMessages(req *chatRequest, toolsOn bool) []upstream.ChatMessag
 	out := make([]upstream.ChatMessage, 0, len(req.Messages))
 	for i, m := range req.Messages {
 		switch m.Role {
-		case "system", "user":
-			out = append(out, upstream.ChatMessage{Role: m.Role, Content: m.Text})
+		case "system", "developer":
+			out = append(out, upstream.ChatMessage{Role: "system", Content: m.Text})
+		case "user":
+			if len(m.ContentParts) > 0 {
+				parts := make([]map[string]any, 0, len(m.ContentParts))
+				for _, p := range m.ContentParts {
+					switch p.Type {
+					case "image_url":
+						parts = append(parts, map[string]any{
+							"type":      "image_url",
+							"image_url": map[string]any{"url": p.ImageURL},
+						})
+					default:
+						parts = append(parts, map[string]any{
+							"type": "text",
+							"text": p.Text,
+						})
+					}
+				}
+				out = append(out, upstream.ChatMessage{Role: "user", Content: parts})
+			} else {
+				out = append(out, upstream.ChatMessage{Role: "user", Content: m.Text})
+			}
 		case "assistant":
 			reasoning := m.ReasoningContent
 			wire := upstream.ChatMessage{Role: "assistant", Content: m.Text, ReasoningContent: &reasoning}
@@ -1123,9 +1399,22 @@ func pairedToolMessages(messages []openAIMessage) (map[int]bool, map[int]bool) {
 	return keepCalls, keepResults
 }
 
-// nativeTools preserves a named function choice by exposing only that function
-// to the upstream, whose tool_choice accepts strings but not a named object.
+// nativeTools validates function definitions and preserves a named choice by
+// exposing only that function to the upstream, whose tool_choice accepts strings.
 func nativeTools(tools []map[string]any, choice toolChoiceOpenAI) ([]map[string]any, error) {
+	for i, tool := range tools {
+		if tool["type"] != "function" {
+			return nil, fmt.Errorf("tools[%d].type must be function", i)
+		}
+		fn, ok := tool["function"].(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("tools[%d].function must be an object", i)
+		}
+		name, _ := fn["name"].(string)
+		if strings.TrimSpace(name) == "" {
+			return nil, fmt.Errorf("tools[%d].function.name must be a non-empty string", i)
+		}
+	}
 	if choice.Mode != "function" {
 		return tools, nil
 	}
@@ -1222,15 +1511,29 @@ func buildCompletion(model, reasoning, content string, calls []openAIToolCall, f
 // 返回 true 表示这是「模型对这个账号不可用」的模型级错误：调用方应立即结束
 // 轮转并向客户端返回明确错误（换账号也是同样的结果）。
 func (h *Handler) handleUpstreamError(acct *pool.Account, model string, err error) bool {
-	if isParamInvalidError(err) {
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	if upstream.IsRequestParamError(err) {
+		return false
+	}
+	// 平台级错误可能以 HTTP 错误（ApiError）或 SSE 内嵌错误（UpstreamError）
+	// 两种载体出现；必须在任何账号/模型处罚之前用 typed error 统一识别。
+	if isGatewayTransientError(err) {
+		logGatewayTransient(acct.Name, err)
 		return false
 	}
 	var ae *upstream.ApiError
-	if errors.As(err, &ae) {
+	if !errors.As(err, &ae) {
+		var ue *upstream.UpstreamError
+		if errors.As(err, &ue) {
+			ae = ue.APIError()
+		}
+	}
+	if ae != nil {
 		// 「模型对这个账号不可用」是账号能力问题，不是账号故障，必须在状态码分支
 		// **之前**判断：not registered / benefit not found 会被嵌入错误包装成
-		// 5xx，落到下面的 `ae.Status >= 500` 就把健康账号冷却 10 分钟——实测
-		// 调用一个未注册模型，整个账号被冷却，后续正常请求全部失败。
+		// 5xx，落到下面的 `ae.Status >= 500` 就把健康账号冷却 10 分钟。
 		if reason := upstreamUnavailableReason(err); reason != "" {
 			markUnusable(acct.UID, model, reason)
 			log.Printf("model unusable account=%s model=%s: %s", acct.Name, model, reason)
@@ -1256,25 +1559,11 @@ func (h *Handler) handleUpstreamError(acct *pool.Account, model string, err erro
 	return false
 }
 
-// isParamInvalidError 判断是否为上游「请求参数无效」类错误（InferHub.001001005）。
-// 这类错误是客户端请求形状问题：换账号结果相同，绝不能冷却账号（曾因此打停整池）。
-func isParamInvalidError(err error) bool {
-	if err == nil {
-		return false
+func isClientDisconnect(ctx context.Context, err error) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return true
 	}
-	var apiErr *upstream.ApiError
-	var streamErr *upstream.UpstreamError
-	var message string
-	switch {
-	case errors.As(err, &apiErr):
-		message = apiErr.Message
-	case errors.As(err, &streamErr):
-		message = streamErr.Code + " " + streamErr.Msg
-	default:
-		return false
-	}
-	low := strings.ToLower(message)
-	return strings.Contains(low, "inferhub.001001005") || strings.Contains(low, "request param is invalid")
+	return errors.Is(err, context.Canceled)
 }
 
 // isConcurrentLimitError 判断是否为上游并发会话上限错误（瞬时、可重试）。
@@ -1296,11 +1585,84 @@ func isQueueLimitError(err *upstream.ApiError) bool {
 		strings.Contains(low, "tpm limit")
 }
 
-func truncateMsg(s string, n int) string {
-	if len(s) > n {
-		return s[:n]
+// upstreamErrorText 提取 typed 上游错误的可判定文本。
+// 只认 ApiError / UpstreamError，避免把任意网络错误文本误判为平台级响应。
+func upstreamErrorText(err error) (string, bool) {
+	var apiErr *upstream.ApiError
+	if errors.As(err, &apiErr) {
+		return apiErr.Message, true
 	}
-	return s
+	var streamErr *upstream.UpstreamError
+	if errors.As(err, &streamErr) {
+		return strings.TrimSpace(streamErr.Code + " " + streamErr.Msg), true
+	}
+	return "", false
+}
+
+// isExplicitWAFBlockMessage 只匹配线上实测到的 CloudWAF 风控页签名：
+// InferHub.MaaS.003002002.502 且正文带 CloudWAF 或「访问被拦截」。
+func isExplicitWAFBlockMessage(msg string) bool {
+	low := strings.ToLower(msg)
+	return strings.Contains(low, "inferhub.maas.003002002.502") &&
+		(strings.Contains(low, "cloudwaf") || strings.Contains(msg, "访问被拦截"))
+}
+
+// isAuthAPIError 识别 typed ApiError 的 401。
+// 401 是账号级 auth 结论，必须优先于任何平台文本分类，仍走原有 Disable 分支。
+func isAuthAPIError(err error) bool {
+	var apiErr *upstream.ApiError
+	return errors.As(err, &apiErr) && (apiErr.Status == 401 || apiErr.Code == 401)
+}
+
+// isExplicitWAFBlockError 识别 typed 上游错误里的显式 WAF 拦截。
+func isExplicitWAFBlockError(err error) bool {
+	if isAuthAPIError(err) {
+		return false
+	}
+	msg, ok := upstreamErrorText(err)
+	return ok && isExplicitWAFBlockMessage(msg)
+}
+
+// isGatewayTransientError 识别 typed 上游错误里的平台级抖动。
+func isGatewayTransientError(err error) bool {
+	if isAuthAPIError(err) {
+		return false
+	}
+	msg, ok := upstreamErrorText(err)
+	return ok && isGatewayTransientMessage(msg)
+}
+
+func logGatewayTransient(account string, err error) {
+	msg, _ := upstreamErrorText(err)
+	log.Printf("upstream gateway transient account=%s msg=%s", account, truncateMsg(msg, 160))
+}
+
+// isGatewayTransientMessage 识别华为平台侧的「与账号无关」抖动。
+// 这类 5xx 与账号状态无关：换账号重试拿到的是一模一样的错误，因此既不能冷却
+// 账号，也不能把模型标记为对该账号不可用（那会让模型被下架整整 30 分钟）。
+//
+// 目前覆盖两类（都是实测踩过的）：
+//   - APIG 网关「接口不存在/未发布」：InferHub.APIG.0101.404
+//   - 华为云 WAF 风控页：InferHub.MaaS.003002002.502 + CloudWAF HTML
+//     （「访问被拦截！」，2026-12-01 01:19 / 01:38 两波把整池账号各冷却 10 分钟）
+//
+// 注意：WAF 虽然同属平台抖动，但它是本次请求的终点（见 isExplicitWAFBlockError），
+// 调用方必须先判 WAF 再走普通轮转。
+func isGatewayTransientMessage(msg string) bool {
+	low := strings.ToLower(msg)
+	return strings.Contains(low, "inferhub.apig.0101.404") ||
+		strings.Contains(low, "the api does not exist or has not been published") ||
+		isExplicitWAFBlockMessage(msg)
+}
+
+func truncateMsg(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	return string([]rune(s)[:n])
 }
 
 // ---------------------------------------------------------------------------
@@ -1318,6 +1680,17 @@ func writeOpenAIError(w http.ResponseWriter, status int, code, msg string) {
 	writeJSON(w, status, map[string]any{
 		"error": map[string]any{"message": msg, "type": "api_error", "code": code},
 	})
+}
+
+// writeUpstreamFailure 直接把上游失败返回给客户端。
+// 显式 WAF 拦截使用该路径：不轮转账号，状态码沿用 ApiError（SSE 内嵌错误默认 502）。
+func writeUpstreamFailure(w http.ResponseWriter, err error) {
+	status := http.StatusBadGateway
+	var ae *upstream.ApiError
+	if errors.As(err, &ae) && ae.Status >= 400 && ae.Status <= 599 {
+		status = ae.Status
+	}
+	writeOpenAIError(w, status, "upstream_error", truncateMsg(err.Error(), 300))
 }
 
 func randHex(n int) string {
@@ -1344,6 +1717,63 @@ func validChatID(s string) bool {
 	return true
 }
 
+const (
+	convStickyTTL  = 24 * time.Hour
+	convMaxEntries = 2000
+)
+
+type convDiskState struct {
+	Chats   map[string]string    `json:"chats"`
+	Conv    map[string]string    `json:"conv_acct,omitempty"`
+	Updated map[string]time.Time `json:"updated,omitempty"`
+}
+
+func (h *Handler) noteConversationLocked(acctName, convID, chatID string) {
+	h.chats[acctName] = chatID
+	if convID == "" {
+		return
+	}
+	now := time.Now()
+	h.convAcct[convID] = acctName
+	h.convUpdated[convID] = now
+
+	for k, ts := range h.convUpdated {
+		if now.Sub(ts) > convStickyTTL {
+			delete(h.convUpdated, k)
+			delete(h.convAcct, k)
+		}
+	}
+	if len(h.convAcct) > convMaxEntries {
+		type kv struct {
+			k  string
+			ts time.Time
+		}
+		list := make([]kv, 0, len(h.convAcct))
+		for k := range h.convAcct {
+			list = append(list, kv{k: k, ts: h.convUpdated[k]})
+		}
+		sort.Slice(list, func(i, j int) bool { return list[i].ts.Before(list[j].ts) })
+		drop := len(list) - convMaxEntries
+		for i := 0; i < drop; i++ {
+			delete(h.convAcct, list[i].k)
+			delete(h.convUpdated, list[i].k)
+		}
+	}
+}
+
+func (h *Handler) scheduleConvSaveLocked() {
+	if h.cfg.ConvStateFile == "" {
+		return
+	}
+	h.convDirty = true
+	if h.convTimer != nil {
+		return
+	}
+	h.convTimer = time.AfterFunc(2*time.Second, func() {
+		h.FlushConversationState()
+	})
+}
+
 func (h *Handler) loadChats() {
 	if h.cfg.ConvStateFile == "" {
 		return
@@ -1352,14 +1782,79 @@ func (h *Handler) loadChats() {
 	if err != nil {
 		return
 	}
-	_ = json.Unmarshal(raw, &h.chats)
+	h.convMu.Lock()
+	defer h.convMu.Unlock()
+	var structured convDiskState
+	if json.Unmarshal(raw, &structured) == nil && structured.Chats != nil {
+		h.chats = structured.Chats
+		now := time.Now()
+		for k, v := range structured.Conv {
+			ts := structured.Updated[k]
+			if ts.IsZero() {
+				ts = now
+			}
+			if now.Sub(ts) <= convStickyTTL {
+				h.convAcct[k] = v
+				h.convUpdated[k] = ts
+			}
+		}
+		return
+	}
+	var legacy map[string]string
+	if json.Unmarshal(raw, &legacy) == nil && legacy != nil {
+		h.chats = legacy
+	}
 }
 
 func (h *Handler) saveChats() {
 	if h.cfg.ConvStateFile == "" {
 		return
 	}
-	raw, _ := json.MarshalIndent(h.chats, "", "  ")
+	h.convMu.Lock()
+	h.scheduleConvSaveLocked()
+	h.convMu.Unlock()
+}
+
+// FlushConversationState 同步将已变更的会话亲和状态原子写入磁盘。
+func (h *Handler) FlushConversationState() {
+	if h.cfg.ConvStateFile == "" {
+		return
+	}
+	h.convMu.Lock()
+	if h.convTimer != nil {
+		h.convTimer.Stop()
+		h.convTimer = nil
+	}
+	if !h.convDirty {
+		h.convMu.Unlock()
+		return
+	}
+	snap := convDiskState{
+		Chats:   make(map[string]string, len(h.chats)),
+		Conv:    make(map[string]string, len(h.convAcct)),
+		Updated: make(map[string]time.Time, len(h.convUpdated)),
+	}
+	for k, v := range h.chats {
+		snap.Chats[k] = v
+	}
+	for k, v := range h.convAcct {
+		snap.Conv[k] = v
+	}
+	for k, v := range h.convUpdated {
+		snap.Updated[k] = v
+	}
+	h.convDirty = false
+	h.convMu.Unlock()
+
+	raw, err := json.MarshalIndent(snap, "", "  ")
+	if err != nil {
+		return
+	}
+	h.convSaveMu.Lock()
+	defer h.convSaveMu.Unlock()
+	if dir := filepath.Dir(h.cfg.ConvStateFile); dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0o700)
+	}
 	if err := os.WriteFile(h.cfg.ConvStateFile+".tmp", raw, 0o600); err != nil {
 		return
 	}

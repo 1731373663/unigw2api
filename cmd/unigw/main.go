@@ -231,8 +231,9 @@ func main() {
 			log.Fatalf("load CodeArts auths: %v", caErr)
 		}
 		caPool, caErr := codeartpool.New(caAuths, codeartpool.Config{
-			MaxConcurrent: cfg.MaxConcurrent,
-			LoginConfig:   codeartupstream.DefaultLoginConfig(),
+			MaxConcurrent:   cfg.MaxConcurrent,
+			LoginConfig:     codeartupstream.DefaultLoginConfig(),
+			UpstreamTimeout: time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second,
 		}, cfg.StateFile+".codearts.json")
 		if caErr != nil {
 			log.Fatalf("build CodeArts pool: %v", caErr)
@@ -253,6 +254,8 @@ func main() {
 			QueueMaxAttempts:  30,
 			ConvStateFile:     cfg.StateFile + ".codearts.chats.json",
 			SoftCooldown:      cfg.SoftRateDur,
+			HistoryFile:       cfg.StateFile + ".codearts.history.jsonl",
+			HistoryLimit:      500,
 		})
 		codeArts = integration.NewCodeArtsAdapter(caHandler)
 		codeArtsHandler = caHandler

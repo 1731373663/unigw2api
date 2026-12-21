@@ -19,3 +19,12 @@
 
 ### 其他
 - 重新构建并提交 `gui/webui/dist` 前端产物。
+
+## 2026-12-21
+
+### CodeArts 模块同步 codearts2api 最新版（4047d1f）
+- 同步 `HITZY2002/codearts2api` 的 `internal/{auth,pool,scheduler,server,upstream}` 到 `codearts/` 包：账号池并发槽位预占/轮转、排队限流改道、网关级错误不误伤账号、参数错误不冷却账号、`max_tokens` 按模型输出上限校验、签到活动 34、模型 ID 大小写匹配、积分余额与调用历史等修复。
+- 新增调用历史与遥测（`codearts/server/history.go`、`codearts/server/telemetry.go`、`codearts/upstream/credits.go`、`codearts/upstream/request_errors.go` 及对应回归测试）。
+- 宿主接线补充 `HistoryFile`/`HistoryLimit` 与 pool `UpstreamTimeout`。
+- 保留 unigw2api 适配层：`ServeChat`/`ModelEntries`/`ServeUnifiedModels`/`Readiness`、`accounts/import` 导入与带确认的 `accounts/delete` 删除接口、`codearts:` 模型前缀剥离、OAuth 回调 redirect 与 ticket 校验。
+

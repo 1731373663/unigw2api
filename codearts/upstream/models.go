@@ -50,8 +50,12 @@ type ModelInfo struct {
 
 // 冷启动种子：福利套餐轮换后新增的模型在首次发现前也要走福利路由，
 // 少带一次头就是一次 404，宁可多带。发现结果只会在此基础上增补。
+//
+// deepseek-v4-flash-0731 / deepseek-v4-pro-0813 已于 2026-12-01 从种子移除：
+// 4 个账号实测全部 TM.000010051「您当前无权调用该模型」，福利网关也不再提供。
+// 留着种子只会让旧客户端每次请求多带一次福利头、多打一趟无用的上游。
 var seedBenefitModels = []string{
-	"deepseek-v4-flash-0731", "deepseek-v4-pro-0813", "glm-5.3-flash",
+	"glm-5.3-flash",
 }
 
 // 内置模型种子（大小写归一用，不标记福利）。
@@ -177,6 +181,31 @@ func AccountModels(accountID string) ([]ModelInfo, bool) {
 	return append([]ModelInfo(nil), ac.infos...), true
 }
 
+// MaxOutputTokens 返回各账号目录中该模型声明的最大输出 token 上限（取最大值）。
+//
+// 上游对 max_tokens 有硬上限（实测 DeepSeek-V4.1-Flash 为 64K，超过即返回
+// InferHub.001001005「request param is invalid」）。目录里没发现该模型、或
+// 条目没有 max_tokens 时 ok=false：调用方应保持透传，不要拿猜测值拦客户端。
+func MaxOutputTokens(model string) (int64, bool) {
+	key := strings.ToLower(strings.TrimSpace(model))
+	if key == "" {
+		return 0, false
+	}
+	canonicalKey := strings.ToLower(CanonicalModel(strings.TrimSpace(model)))
+	catalog.RLock()
+	defer catalog.RUnlock()
+	var limit int64
+	for _, ac := range catalog.accounts {
+		for _, mi := range ac.infos {
+			idLow := strings.ToLower(mi.ID)
+			if (idLow == key || (canonicalKey != "" && idLow == canonicalKey)) && mi.MaxTokens > limit {
+				limit = mi.MaxTokens
+			}
+		}
+	}
+	return limit, limit > 0
+}
+
 // AccountCatalogStale 报告某账号目录是否需重新发现（未发现或超过 CatalogTTL）。
 func AccountCatalogStale(accountID string) bool {
 	catalog.RLock()
@@ -293,23 +322,22 @@ func (c *Client) FetchModels(acct *auth.Auth) ([]ModelInfo, error) {
 	if acct == nil {
 		return nil, fmt.Errorf("account required for model fetch")
 	}
+	tok, ak, sk := acct.Credentials()
 	cred := SignCredential{
-		AccessKeyID:     acct.AccessKeyID,
-		SecretAccessKey: acct.SecretAccessKey,
-		SecurityToken:   acct.CloudDragonTok,
+		AccessKeyID:     ak,
+		SecretAccessKey: sk,
+		SecurityToken:   tok,
 	}
-	accountID := acct.UserID
+	accountID := acct.UserIDSnapshot()
 	var sets [][]ModelInfo
 	if infos, err := c.fetchAgentModels(cred); err != nil {
 		Log("agent models: %v", err)
 	} else {
 		sets = append(sets, infos)
 	}
-	builtinOK := false
 	if infos, err := c.fetchBuiltinModels(accountID, cred); err != nil {
 		Log("builtin models: %v", err)
 	} else {
-		builtinOK = true
 		sets = append(sets, infos)
 	}
 	benefitOK := false
@@ -323,8 +351,8 @@ func (c *Client) FetchModels(acct *auth.Auth) ([]ModelInfo, error) {
 	if len(out) == 0 {
 		return nil, fmt.Errorf("models api returned empty list")
 	}
-	// 福利来源失败但内置来源成功：保留上一轮已确认的福利条目，别把标记弄丢。
-	setAccountModels(accountID, out, builtinOK && !benefitOK)
+	// 福利来源失败时：保留上一轮已确认的福利条目，别把标记弄丢。
+	setAccountModels(accountID, out, !benefitOK)
 	return out, nil
 }
 

@@ -16,6 +16,7 @@ type CheckinClient interface {
 type CheckinStatus struct {
 	OK        bool      `json:"ok"`
 	Message   string    `json:"message"`
+	Credits   float64   `json:"credits"` // 本次上游实际返回的领取量，不做文案推断
 	CheckedAt time.Time `json:"checked_at"`
 }
 
@@ -37,24 +38,27 @@ func (p *Pool) Checkin(ctx context.Context, name string) (upstream.CheckinResult
 	if disabled {
 		return upstream.CheckinResult{}, fmt.Errorf("account disabled")
 	}
-	ok, err := p.Validate(a)
+	ok, err := p.ValidateContext(ctx, a)
 	if err != nil || !ok {
 		if err == nil {
 			err = fmt.Errorf("token invalid; re-login required")
 		}
 		return upstream.CheckinResult{}, err
 	}
-	token, ak, sk := a.Auth.Credentials()
+	authz := a.AuthSnapshot()
+	token, ak, sk := authz.Credentials()
 	client := p.cfg.CheckinClient
 	if client == nil {
+		a.mu.Lock()
 		client = a.Client
+		a.mu.Unlock()
 	}
 	result, err := client.Checkin(ctx, upstream.SignCredential{SecurityToken: token, AccessKeyID: ak, SecretAccessKey: sk})
 	if err != nil {
 		result.OK, result.Message = false, err.Error()
 	}
 	a.mu.Lock()
-	a.checkin = &CheckinStatus{OK: result.OK, Message: result.Message, CheckedAt: time.Now()}
+	a.checkin = &CheckinStatus{OK: result.OK, Message: result.Message, Credits: result.Credits, CheckedAt: time.Now()}
 	a.mu.Unlock()
 	return result, err
 }
