@@ -28,6 +28,7 @@ import (
 	"unigw2api/gui/webui"
 	guipstream "unigw2api/gui/workbuddy"
 	"unigw2api/internal/auth"
+	"unigw2api/internal/buildinfo"
 	"unigw2api/internal/metrics"
 	"unigw2api/internal/pool"
 	"unigw2api/internal/provider"
@@ -400,7 +401,7 @@ func guiAdminHandler(cfg *Config, cfgPath string, codeArts http.Handler, reload 
 	if err != nil {
 		return nil, err
 	}
-	console := api.NewServer(userCfg, svc, static, "dev")
+	console := api.NewServer(userCfg, svc, static, buildinfo.SHA())
 	// An explicitly nil interface is required when the optional provider is disabled.
 	if cfg.CodeArtsEnabled {
 		console.SetCodeArtsHandler(codeArts)

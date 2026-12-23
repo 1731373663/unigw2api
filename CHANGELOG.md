@@ -20,6 +20,12 @@
 ### 其他
 - 重新构建并提交 `gui/webui/dist` 前端产物。
 
+## 2026-12-23
+
+### 系统页显示版本
+- 构建时自动读取当前 Git 提交 SHA 并注入 `unigw2api`（Docker 构建也支持通过 `GIT_COMMIT` 覆盖），系统页「运行状态」显示 7 位短 SHA，完整值由 `/api/system` 的 `version` 字段返回。
+- 以后更新代码后重新构建镜像，版本号会自动跟随 GitHub 最新提交变化。
+
 ## 2026-12-21
 
 ### CodeArts 模块同步 codearts2api 最新版（4047d1f）

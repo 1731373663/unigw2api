@@ -7,12 +7,15 @@ COPY web/ ./
 RUN npm run build
 
 FROM golang:1.27-alpine AS build
+RUN apk add --no-cache git
+ARG GIT_COMMIT
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 COPY --from=frontend /src/gui/webui/dist ./gui/webui/dist
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/unigw ./cmd/unigw
+RUN COMMIT="${GIT_COMMIT:-$(git rev-parse HEAD 2>/dev/null || echo dev)}"; \
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X unigw2api/internal/buildinfo.Commit=${COMMIT}" -o /out/unigw ./cmd/unigw
 RUN set -eu; for tool in login credit signin trial activity; do \
       CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/$tool ./cmd/$tool; \
     done

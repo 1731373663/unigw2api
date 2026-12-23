@@ -1,7 +1,6 @@
 auths/
 data/
 *.tmp
-.git/
 .gitignore
 docs/
 scripts/__pycache__/

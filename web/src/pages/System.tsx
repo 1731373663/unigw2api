@@ -6,6 +6,11 @@ import { api, ApiError } from '../api'
 import type { SessionInfo, SystemInfo, TaskListResponse } from '../types'
 import { Alert, Badge, ConfirmDialog, fmtDuration, fmtISO, Modal, Spinner } from '../ui'
 
+function shortSHA(value?: string): string {
+  const v = (value ?? '').trim()
+  return /^[0-9a-f]{40}$/i.test(v) ? v.slice(0, 7) : v
+}
+
 export default function System({
   session,
   onSessionRefresh,
@@ -81,7 +86,7 @@ export default function System({
           <div><dt>网关地址</dt><dd className="mono">{info?.gateway_url}</dd></div>
           <div><dt>身份标识</dt><dd>{gatewayServiceOK ? <><CircleCheck size={15} /> 统一网关</> : <span className="text-danger">{info?.gateway_health_error || '无法确认身份'}</span>}</dd></div>
           <div><dt>账号池</dt><dd>{info?.gateway_health ? `${info.gateway_health.healthy} / ${info.gateway_health.total} 可用` : '—'}</dd></div>
-          <div><dt>面板版本</dt><dd className="mono">{info?.version || 'dev'}</dd></div>
+          <div><dt>版本</dt><dd className="mono" title={info?.version || undefined}>{shortSHA(info?.version) || '未知'}</dd></div>
           <div><dt>运行时长</dt><dd>{info ? fmtDuration(info.uptime_sec) : '—'}</dd></div>
           <div><dt>运行模式</dt><dd>{info?.read_only ? <Badge cls="badge-warn">只读</Badge> : <Badge cls="badge-ok">可写</Badge>}{info?.dangerous_ops ? <Badge cls="badge-warn">高危已解锁</Badge> : <Badge cls="badge-dim">高危已锁定</Badge>}</dd></div>
         </dl>
